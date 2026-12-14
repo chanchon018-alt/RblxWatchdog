@@ -29,6 +29,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.DataOutputStream
+import java.io.File
 import java.io.InputStreamReader
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -62,7 +63,6 @@ class WatchdogService : Service() {
     private var overlayRoot: LinearLayout? = null
     private var overlayParams: WindowManager.LayoutParams? = null
     private var isOverlayExpanded = false
-    private var activeFocusSessionId: String? = null
 
     companion object {
         const val PREFS_NAME = "watchdog_prefs"
@@ -73,9 +73,35 @@ class WatchdogService : Service() {
         @Volatile
         var isRunning: Boolean = false
 
+        @Volatile
+        var activeFocusSessionId: String? = null
+
         val sessionStates = ConcurrentHashMap<String, String>()
+        val sessionStartTimes = ConcurrentHashMap<String, Long>()
         private val logLines = ArrayDeque<String>()
         var onUpdateListener: (() -> Unit)? = null
+
+        private var prevCpuTotal = 0L
+        private var prevCpuIdle = 0L
+
+        fun getThumbFile(context: Context, sessionId: String): File {
+            return File(context.cacheDir, "thumb_$sessionId.png")
+        }
+
+        fun captureThumbnail(context: Context, sessionId: String) {
+            val file = getThumbFile(context, sessionId)
+            val path = file.absolutePath
+            runRootCommand("screencap -p \"$path\" && chmod 644 \"$path\"")
+        }
+
+        fun formatUptime(startMs: Long): String {
+            val sec = ((System.currentTimeMillis() - startMs) / 1000L).coerceAtLeast(0L)
+            return when {
+                sec < 60L -> "${sec}S"
+                sec < 3600L -> "${sec / 60L}M"
+                else -> "${sec / 3600L}H"
+            }
+        }
 
         fun loadSessions(context: Context): MutableList<SessionItem> {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -88,7 +114,7 @@ class WatchdogService : Service() {
                     result.add(
                         SessionItem(
                             id = obj.optString("id", UUID.randomUUID().toString()),
-                            name = obj.optString("name", "Session ${i + 1}"),
+                            name = obj.optString("name", "Roblox #${i + 1}"),
                             packageName = obj.optString("packageName", "com.roblox.client"),
                             placeId = obj.optString("placeId", ""),
                             privateLink = obj.optString("privateLink", ""),
@@ -172,23 +198,46 @@ class WatchdogService : Service() {
             return output.toString()
         }
 
-        fun getRamUsageSummary(): String {
-            val raw = runRootCommand("grep -iE 'MemTotal|MemAvailable' /proc/meminfo")
+        fun getCpuAndRamSummary(): String {
+            val raw = runRootCommand("head -n 1 /proc/stat; grep -iE 'MemTotal|MemAvailable' /proc/meminfo")
+            var cpuPct = 0
             var totalKb = 0L
             var availKb = 0L
+
             for (line in raw.lines()) {
-                val num = Regex("\\d+").find(line)?.value?.toLongOrNull() ?: continue
-                if (line.startsWith("MemTotal", true)) totalKb = num
-                if (line.startsWith("MemAvailable", true)) availKb = num
+                val trimmed = line.trim()
+                if (trimmed.startsWith("cpu ")) {
+                    val nums = trimmed.split(Regex("\\s+")).drop(1).mapNotNull { it.toLongOrNull() }
+                    if (nums.size >= 4) {
+                        val idle = nums[3] + (nums.getOrNull(4) ?: 0L)
+                        val total = nums.sum()
+                        val diffTotal = total - prevCpuTotal
+                        val diffIdle = idle - prevCpuIdle
+                        if (prevCpuTotal > 0L && diffTotal > 0L) {
+                            cpuPct = (((diffTotal - diffIdle) * 100L) / diffTotal).toInt().coerceIn(0, 100)
+                        }
+                        prevCpuTotal = total
+                        prevCpuIdle = idle
+                    }
+                } else if (trimmed.startsWith("MemTotal", true)) {
+                    totalKb = Regex("\\d+").find(trimmed)?.value?.toLongOrNull() ?: 0L
+                } else if (trimmed.startsWith("MemAvailable", true)) {
+                    availKb = Regex("\\d+").find(trimmed)?.value?.toLongOrNull() ?: 0L
+                }
             }
-            if (totalKb <= 0L) return "RAM --"
-            val usedGb = (totalKb - availKb) / 1048576.0
-            val totalGb = totalKb / 1048576.0
-            val pct = (((totalKb - availKb) * 100.0) / totalKb).toInt().coerceIn(0, 100)
-            return String.format(Locale.US, "RAM %.1f / %.1f GB (%d%%)", usedGb, totalGb, pct)
+
+            val ramText = if (totalKb > 0L) {
+                val usedGb = (totalKb - availKb) / 1048576.0
+                val totalGb = totalKb / 1048576.0
+                String.format(Locale.US, "%.1f/%.1fG", usedGb, totalGb)
+            } else {
+                "--"
+            }
+            return "CPU $cpuPct% · RAM $ramText"
         }
 
         fun bringSessionToFront(session: SessionItem) {
+            activeFocusSessionId = session.id
             if (session.userId > 0) {
                 runRootCommand("am start-user ${session.userId}")
             }
@@ -205,10 +254,19 @@ class WatchdogService : Service() {
             } else {
                 runRootCommand("monkey -p ${session.packageName} -c android.intent.category.LAUNCHER 1")
             }
-            appendLog("สลับไปหน้าจอ: ${session.name} (U${session.userId})")
+            sessionStartTimes.putIfAbsent(session.id, System.currentTimeMillis())
+            sessionStates[session.id] = "Running"
+            appendLog("เปิดหน้าจอนอกแอพ: ${session.name}")
         }
 
-        fun forceRestartSingleSession(session: SessionItem) {
+        fun forceRestartSingleSession(context: Context, session: SessionItem) {
+            activeFocusSessionId = session.id
+            if (VirtualDisplayManager.isVirtualDisplayMode(context)) {
+                VirtualDisplayManager.launchOnVirtualDisplay(context, session, forceStopFirst = true)
+                onUpdateListener?.invoke()
+                return
+            }
+
             val targetUri = when {
                 session.privateLink.isNotBlank() -> session.privateLink
                 session.placeId.isNotBlank() -> "roblox://experiences/start?placeId=${session.placeId}"
@@ -227,7 +285,22 @@ class WatchdogService : Service() {
             } else {
                 bringSessionToFront(session)
             }
+            sessionStartTimes[session.id] = System.currentTimeMillis()
+            sessionStates[session.id] = "Running"
             appendLog("สั่งรีสตาร์ททันที: ${session.name}")
+            onUpdateListener?.invoke()
+        }
+
+        fun stopSingleSession(context: Context, session: SessionItem) {
+            val updated = loadSessions(context).map {
+                if (it.id == session.id) it.copy(enabled = false) else it
+            }
+            saveSessions(context, updated)
+            sessionStates[session.id] = "Stopped"
+            sessionStartTimes.remove(session.id)
+            runRootCommand("am force-stop --user ${session.userId} ${session.packageName}")
+            VirtualDisplayManager.release(session.id)
+            appendLog("หยุด Session: ${session.name}")
         }
 
         fun setupMultiUsersForPackage(pkg: String, totalCount: Int): Pair<List<Int>, String> {
@@ -272,13 +345,13 @@ class WatchdogService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundSafe("กำลังเริ่มต้น Watchdog v3.0...")
+        startForegroundSafe("กำลังเริ่มต้น Watchdog v5.0...")
         acquireWakeLock()
         mainHandler.post { setupOverlayIfAllowed() }
 
         if (!isRunning) {
             isRunning = true
-            appendLog("=== เริ่มระบบ Watchdog v3.0 ===")
+            appendLog("=== เริ่มระบบ Watchdog v5.0 ===")
             onUpdateListener?.invoke()
             workerThread = thread(name = "RblxWatchdogLoop") { runLoop() }
         }
@@ -301,16 +374,20 @@ class WatchdogService : Service() {
                 val afkIntervalSec = prefs.getInt("afk_interval", 600).coerceAtLeast(0)
                 val minRamMb = prefs.getInt("min_ram_mb", 350).coerceAtLeast(0)
                 val publicFallback = prefs.getBoolean("public_fallback", true)
+                val vdMode = VirtualDisplayManager.isVirtualDisplayMode(this)
 
                 val allSessions = loadSessions(this)
                 val activeSessions = allSessions.filter { it.enabled && it.packageName.isNotBlank() }
 
                 for (s in allSessions) {
-                    if (!s.enabled) sessionStates[s.id] = "Paused"
+                    if (!s.enabled) {
+                        sessionStates[s.id] = "Stopped"
+                        sessionStartTimes.remove(s.id)
+                    }
                 }
 
                 if (activeSessions.isEmpty()) {
-                    updateNotification("ไม่มี Session ที่เปิดใช้งาน")
+                    updateNotification("ไม่มี Session ที่เปิดอยู่")
                     onUpdateListener?.invoke()
                     Thread.sleep(checkIntervalSec * 1000L)
                     continue
@@ -329,8 +406,13 @@ class WatchdogService : Service() {
                     }
                 }
 
-                // 2. อ่านรายการโปรเซสและ Logcat รอบเดียวเพื่อประหยัด CPU
+                // 2. เช็กโปรเซสและ Logcat
                 val psOutput = runRootCommand("ps -A")
+                val topFocusRaw = if (!vdMode) {
+                    runRootCommand("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -n 3")
+                } else {
+                    ""
+                }
                 val recentLog = runRootCommand("logcat -d -t 150")
                 val logLinesList = recentLog.lines()
 
@@ -341,7 +423,7 @@ class WatchdogService : Service() {
                     if (pids.isEmpty()) {
                         sessionStates[session.id] = "Rejoining..."
                         appendLog("[${session.name}] ปิดตัวลง -> สั่ง Rejoin")
-                        relaunchSession(session, publicFallback, failCounts)
+                        relaunchSession(session, publicFallback, vdMode, failCounts)
                         continue
                     }
 
@@ -353,15 +435,21 @@ class WatchdogService : Service() {
                     if (disconnected) {
                         sessionStates[session.id] = "Rejoining..."
                         appendLog("[${session.name}] พบสัญญาณหลุด -> รีสตาร์ท")
-                        relaunchSession(session, publicFallback, failCounts)
+                        relaunchSession(session, publicFallback, vdMode, failCounts)
                         continue
                     }
 
                     failCounts[session.id] = 0
                     sessionStates[session.id] = "Running"
+                    sessionStartTimes.putIfAbsent(session.id, System.currentTimeMillis())
+
+                    if (!vdMode && topFocusRaw.contains(session.packageName) && !topFocusRaw.contains(packageName)) {
+                        activeFocusSessionId = session.id
+                        captureThumbnail(this, session.id)
+                    }
                 }
 
-                updateNotification("กำลังคุม ${activeSessions.size} จอ (ปกติ)")
+                updateNotification("กำลังคุม ${activeSessions.size} จอ (${if (vdMode) "VD" else "Normal"})")
                 onUpdateListener?.invoke()
                 mainHandler.post { if (isOverlayExpanded) renderOverlayContent() }
 
@@ -369,13 +457,24 @@ class WatchdogService : Service() {
                 if (afkIntervalSec > 0) {
                     val now = System.currentTimeMillis()
                     if (now - lastAfkMs >= afkIntervalSec * 1000L) {
-                        val target = activeSessions.firstOrNull { it.id == activeFocusSessionId }
-                            ?: activeSessions.first()
-                        val rx = (target.tapX + Random.nextInt(-25, 26)).coerceAtLeast(10)
-                        val ry = (target.tapY + Random.nextInt(-25, 26)).coerceAtLeast(10)
-                        Thread.sleep(Random.nextLong(1000L, 2500L))
-                        runRootCommand("input tap $rx $ry")
-                        appendLog("Anti-AFK: แตะพิกัด ($rx, $ry)")
+                        if (vdMode) {
+                            for (session in activeSessions) {
+                                val dispId = VirtualDisplayManager.getDisplayId(session.id) ?: continue
+                                val inst = VirtualDisplayManager.getInstance(session.id) ?: continue
+                                val rx = (inst.width / 2 + Random.nextInt(-30, 31)).coerceIn(10, inst.width - 10)
+                                val ry = (inst.height / 2 + Random.nextInt(-30, 31)).coerceIn(10, inst.height - 10)
+                                VirtualDisplayManager.injectTap(dispId, rx, ry)
+                            }
+                            appendLog("Anti-AFK (VD): แตะทุกจอที่เปิดอยู่")
+                        } else {
+                            val target = activeSessions.firstOrNull { it.id == activeFocusSessionId }
+                                ?: activeSessions.first()
+                            val rx = (target.tapX + Random.nextInt(-25, 26)).coerceAtLeast(10)
+                            val ry = (target.tapY + Random.nextInt(-25, 26)).coerceAtLeast(10)
+                            Thread.sleep(Random.nextLong(1000L, 2500L))
+                            runRootCommand("input tap $rx $ry")
+                            appendLog("Anti-AFK: แตะพิกัด ($rx, $ry)")
+                        }
                         lastAfkMs = System.currentTimeMillis()
                     }
                 }
@@ -401,8 +500,7 @@ class WatchdogService : Service() {
             val trimmed = line.trim()
             if (!trimmed.endsWith(pkg)) continue
             val parts = trimmed.split(Regex("\\s+"))
-            if (parts.size < 2) continue
-            if (parts.last() != pkg) continue
+            if (parts.size < 2 || parts.last() != pkg) continue
             val userCol = parts[0]
             val pidCol = parts[1]
             if (userCol.startsWith(userPrefix) || (userId == 0 && !userCol.startsWith("u"))) {
@@ -421,24 +519,33 @@ class WatchdogService : Service() {
     private fun relaunchSession(
         session: SessionItem,
         publicFallback: Boolean,
+        vdMode: Boolean,
         failCounts: MutableMap<String, Int>
     ) {
         val fails = failCounts.getOrDefault(session.id, 0)
         val usePrivate = session.privateLink.isNotBlank() && (!publicFallback || fails < 3)
+        val effectiveSession = if (usePrivate) session else session.copy(privateLink = "")
+
+        updateNotification("กำลังเปิด: ${session.name}")
+        onUpdateListener?.invoke()
+
+        if (vdMode) {
+            runRootCommand("logcat -c")
+            VirtualDisplayManager.launchOnVirtualDisplay(this, effectiveSession, forceStopFirst = true)
+            failCounts[session.id] = fails + 1
+            activeFocusSessionId = session.id
+            sessionStartTimes[session.id] = System.currentTimeMillis()
+            Thread.sleep(25_000L)
+            sessionStates[session.id] = "Running"
+            onUpdateListener?.invoke()
+            return
+        }
+
         val targetUri = when {
             usePrivate -> session.privateLink
             session.placeId.isNotBlank() -> "roblox://experiences/start?placeId=${session.placeId}"
             else -> ""
         }
-
-        if (targetUri.isBlank()) {
-            sessionStates[session.id] = "No Place ID"
-            appendLog("[${session.name}] ข้าม: ยังไม่ได้ใส่ Place ID หรือ VIP Link")
-            return
-        }
-
-        updateNotification("กำลัง Rejoin: ${session.name}")
-        onUpdateListener?.invoke()
 
         if (session.userId > 0) {
             runRootCommand("am start-user ${session.userId}")
@@ -447,16 +554,24 @@ class WatchdogService : Service() {
         Thread.sleep(2000L)
         runRootCommand("logcat -c")
 
-        val safeUri = targetUri.replace("\"", "\\\"")
-        runRootCommand(
-            "am start --user ${session.userId} -a android.intent.action.VIEW -p ${session.packageName} -d \"$safeUri\""
-        )
+        if (targetUri.isNotBlank()) {
+            val safeUri = targetUri.replace("\"", "\\\"")
+            runRootCommand(
+                "am start --user ${session.userId} -a android.intent.action.VIEW -p ${session.packageName} -d \"$safeUri\""
+            )
+            appendLog("[${session.name}] เปิด ${if (usePrivate) "VIP Link" else "Place ${session.placeId}"} รอโหลด 25 วิ")
+        } else {
+            bringSessionToFront(session)
+            appendLog("[${session.name}] เปิดหน้าหลักเกม")
+        }
+
         failCounts[session.id] = fails + 1
         activeFocusSessionId = session.id
+        sessionStartTimes[session.id] = System.currentTimeMillis()
 
-        appendLog("[${session.name}] เปิด ${if (usePrivate) "VIP Link" else "Place ${session.placeId}"} รอโหลด 25 วิ")
         Thread.sleep(25_000L)
         sessionStates[session.id] = "Running"
+        captureThumbnail(this, session.id)
         onUpdateListener?.invoke()
     }
 
@@ -523,14 +638,12 @@ class WatchdogService : Service() {
             return
         }
 
-        // แผงควบคุมเมื่อกดขยาย
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = makeRounded(Color.parseColor("#E6141418"), 14f, Color.parseColor("#3F3F46"))
             setPadding(dp(10), dp(10), dp(10), dp(10))
         }
 
-        // Header ลากย้ายได้ + ปุ่มย่อ
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -560,8 +673,8 @@ class WatchdogService : Service() {
         topBar.addView(btnClose)
         panel.addView(topBar)
 
-        // ปุ่มสลับแต่ละจอ
         val sessions = loadSessions(this).filter { it.enabled }
+        val vdMode = VirtualDisplayManager.isVirtualDisplayMode(this)
         for ((index, session) in sessions.withIndex()) {
             val isFocused = session.id == activeFocusSessionId
             val state = sessionStates[session.id] ?: "Idle"
@@ -579,16 +692,30 @@ class WatchdogService : Service() {
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(6) }
                 setOnClickListener {
+                    val prevId = activeFocusSessionId
                     activeFocusSessionId = session.id
                     isOverlayExpanded = false
                     renderOverlayContent()
-                    thread { bringSessionToFront(session) }
+                    if (vdMode) {
+                        val i = Intent(this@WatchdogService, VirtualDisplayActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            putExtra("session_id", session.id)
+                            putExtra("auto_launch", VirtualDisplayManager.getDisplayId(session.id) == null)
+                        }
+                        startActivity(i)
+                    } else {
+                        thread {
+                            if (prevId != null && prevId != session.id) {
+                                captureThumbnail(this@WatchdogService, prevId)
+                            }
+                            bringSessionToFront(session)
+                        }
+                    }
                 }
             }
             panel.addView(btn)
         }
 
-        // แถวปุ่มคำสั่งหลัก: Dashboard / Restart / Stop
         val actionsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -598,12 +725,20 @@ class WatchdogService : Service() {
         }
 
         actionsRow.addView(makeOverlayBtn("Dashboard", "#3F3F46") {
+            val curId = activeFocusSessionId
             isOverlayExpanded = false
             renderOverlayContent()
-            val i = Intent(this, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            thread {
+                if (!vdMode && curId != null) {
+                    captureThumbnail(this@WatchdogService, curId)
+                }
+                mainHandler.post {
+                    val i = Intent(this@WatchdogService, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    }
+                    startActivity(i)
+                }
             }
-            startActivity(i)
         })
 
         actionsRow.addView(makeOverlayBtn("Restart", "#D97706") {
@@ -611,7 +746,7 @@ class WatchdogService : Service() {
             isOverlayExpanded = false
             renderOverlayContent()
             if (target != null) {
-                thread { forceRestartSingleSession(target) }
+                thread { forceRestartSingleSession(this@WatchdogService, target) }
             }
         })
 
@@ -737,7 +872,7 @@ class WatchdogService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Rblx Watchdog v3.0")
+            .setContentTitle("Rblx Watchdog v5.0")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(pendingIntent)
@@ -762,6 +897,8 @@ class WatchdogService : Service() {
         workerThread?.interrupt()
         workerThread = null
         sessionStates.clear()
+        sessionStartTimes.clear()
+        VirtualDisplayManager.releaseAll()
         mainHandler.post { removeOverlay() }
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
