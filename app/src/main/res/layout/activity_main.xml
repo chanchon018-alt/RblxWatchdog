@@ -1,0 +1,330 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#121215"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <!-- Header & Status -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="#1E1E24"
+            android:orientation="vertical"
+            android:padding="14dp"
+            android:layout_marginBottom="12dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Rblx Watchdog Controller"
+                android:textColor="#FFFFFF"
+                android:textSize="20sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="สถานะ: หยุดทำงาน"
+                android:textColor="#EF4444"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Package Names -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Package Names (คั่นด้วยเว้นวรรคหรือ , กรณีหลายจอ)"
+            android:textColor="#A1A1AA"
+            android:textSize="12sp" />
+
+        <EditText
+            android:id="@+id/etPackages"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="10dp"
+            android:background="#27272A"
+            android:hint="com.roblox.client"
+            android:inputType="textNoSuggestions"
+            android:padding="10dp"
+            android:textColor="#FFFFFF"
+            android:textColorHint="#71717A"
+            android:textSize="14sp" />
+
+        <!-- Place ID -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Place ID (แมพหลัก / แมพสำรอง)"
+            android:textColor="#A1A1AA"
+            android:textSize="12sp" />
+
+        <EditText
+            android:id="@+id/etPlaceId"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="10dp"
+            android:background="#27272A"
+            android:hint="เช่น 2753915549"
+            android:inputType="number"
+            android:padding="10dp"
+            android:textColor="#FFFFFF"
+            android:textColorHint="#71717A"
+            android:textSize="14sp" />
+
+        <!-- Private Link -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Private / VIP Server Link (ไม่ใส่ได้)"
+            android:textColor="#A1A1AA"
+            android:textSize="12sp" />
+
+        <EditText
+            android:id="@+id/etPrivateLink"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="10dp"
+            android:background="#27272A"
+            android:hint="https://www.roblox.com/share?code=..."
+            android:inputType="textUri"
+            android:padding="10dp"
+            android:textColor="#FFFFFF"
+            android:textColorHint="#71717A"
+            android:textSize="14sp" />
+
+        <!-- Timers & RAM Grid -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginBottom="10dp">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical"
+                android:layout_marginEnd="6dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="เช็กทุก (วินาที)"
+                    android:textColor="#A1A1AA"
+                    android:textSize="12sp" />
+
+                <EditText
+                    android:id="@+id/etCheckInterval"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:background="#27272A"
+                    android:inputType="number"
+                    android:padding="10dp"
+                    android:text="15"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical"
+                android:layout_marginStart="6dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="กัน AFK ทุก (วิ, 0=ปิด)"
+                    android:textColor="#A1A1AA"
+                    android:textSize="12sp" />
+
+                <EditText
+                    android:id="@+id/etAfkInterval"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:background="#27272A"
+                    android:inputType="number"
+                    android:padding="10dp"
+                    android:text="600"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginBottom="10dp">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical"
+                android:layout_marginEnd="6dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="เกณฑ์เคลียร์ RAM (MB)"
+                    android:textColor="#A1A1AA"
+                    android:textSize="12sp" />
+
+                <EditText
+                    android:id="@+id/etMinRam"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:background="#27272A"
+                    android:inputType="number"
+                    android:padding="10dp"
+                    android:text="350"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical"
+                android:layout_marginStart="6dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="พิกัดแตะ AFK (X,Y)"
+                    android:textColor="#A1A1AA"
+                    android:textSize="12sp" />
+
+                <EditText
+                    android:id="@+id/etTapCoords"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:background="#27272A"
+                    android:inputType="text"
+                    android:padding="10dp"
+                    android:text="500,500"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Switches -->
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/swPublicFallback"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:checked="true"
+            android:text="สลับเข้า Public Place ID หาก VIP เข้าไม่ได้ 3 ครั้ง"
+            android:textColor="#E4E4E7"
+            android:textSize="13sp"
+            android:layout_marginBottom="6dp" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/swAutoBoot"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:checked="false"
+            android:text="รัน Watchdog อัตโนมัติหลังเครื่อง Redfinger รีบูต"
+            android:textColor="#E4E4E7"
+            android:textSize="13sp"
+            android:layout_marginBottom="14dp" />
+
+        <!-- Action Buttons -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginBottom="8dp">
+
+            <Button
+                android:id="@+id/btnStart"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginEnd="6dp"
+                android:backgroundTint="#22C55E"
+                android:text="เริ่มทำงาน"
+                android:textColor="#FFFFFF"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnStop"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginStart="6dp"
+                android:backgroundTint="#EF4444"
+                android:text="หยุด"
+                android:textColor="#FFFFFF"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginBottom="12dp">
+
+            <Button
+                android:id="@+id/btnTestRoot"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginEnd="6dp"
+                android:backgroundTint="#5865F2"
+                android:text="เช็กสิทธิ์ Root"
+                android:textColor="#FFFFFF" />
+
+            <Button
+                android:id="@+id/btnClearLogs"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginStart="6dp"
+                android:backgroundTint="#3F3F46"
+                android:text="ล้าง Log"
+                android:textColor="#FFFFFF" />
+        </LinearLayout>
+
+        <!-- Live Logs -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="บันทึกการทำงาน (Live Log)"
+            android:textColor="#A1A1AA"
+            android:textSize="12sp"
+            android:layout_marginBottom="4dp" />
+
+        <TextView
+            android:id="@+id/tvLogs"
+            android:layout_width="match_parent"
+            android:layout_height="220dp"
+            android:background="#09090B"
+            android:fontFamily="monospace"
+            android:padding="10dp"
+            android:text="พร้อมทำงาน..."
+            android:textColor="#4ADE80"
+            android:textSize="11sp" />
+
+    </LinearLayout>
+</ScrollView>
