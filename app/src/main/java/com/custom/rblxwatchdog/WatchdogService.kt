@@ -12,15 +12,30 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.DataOutputStream
 import java.io.InputStreamReader
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.random.Random
+
+data class SessionItem(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val packageName: String,
+    val placeId: String,
+    val privateLink: String,
+    val tapX: Int = 500,
+    val tapY: Int = 500,
+    val enabled: Boolean = true
+)
 
 class WatchdogService : Service() {
 
@@ -29,20 +44,69 @@ class WatchdogService : Service() {
 
     companion object {
         const val PREFS_NAME = "watchdog_prefs"
+        private const val KEY_SESSIONS = "sessions_json"
         private const val CHANNEL_ID = "rblx_watchdog_channel"
         private const val NOTIF_ID = 1001
 
         @Volatile
         var isRunning: Boolean = false
 
+        val sessionStates = ConcurrentHashMap<String, String>()
         private val logLines = ArrayDeque<String>()
         var onUpdateListener: (() -> Unit)? = null
+
+        fun loadSessions(context: Context): MutableList<SessionItem> {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = prefs.getString(KEY_SESSIONS, null) ?: return mutableListOf()
+            val result = mutableListOf<SessionItem>()
+            try {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    result.add(
+                        SessionItem(
+                            id = obj.optString("id", UUID.randomUUID().toString()),
+                            name = obj.optString("name", "Session ${i + 1}"),
+                            packageName = obj.optString("packageName", "com.roblox.client"),
+                            placeId = obj.optString("placeId", ""),
+                            privateLink = obj.optString("privateLink", ""),
+                            tapX = obj.optInt("tapX", 500),
+                            tapY = obj.optInt("tapY", 500),
+                            enabled = obj.optBoolean("enabled", true)
+                        )
+                    )
+                }
+            } catch (_: Exception) {
+            }
+            return result
+        }
+
+        fun saveSessions(context: Context, list: List<SessionItem>) {
+            val arr = JSONArray()
+            for (s in list) {
+                val obj = JSONObject().apply {
+                    put("id", s.id)
+                    put("name", s.name)
+                    put("packageName", s.packageName)
+                    put("placeId", s.placeId)
+                    put("privateLink", s.privateLink)
+                    put("tapX", s.tapX)
+                    put("tapY", s.tapY)
+                    put("enabled", s.enabled)
+                }
+                arr.put(obj)
+            }
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_SESSIONS, arr.toString())
+                .apply()
+        }
 
         fun appendLog(msg: String) {
             val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
             synchronized(logLines) {
                 logLines.addLast("[$time] $msg")
-                while (logLines.size > 60) {
+                while (logLines.size > 80) {
                     logLines.removeFirst()
                 }
             }
@@ -56,7 +120,7 @@ class WatchdogService : Service() {
 
         fun getLogsText(): String {
             synchronized(logLines) {
-                return if (logLines.isEmpty()) "ยังไม่มีบันทึก..." else logLines.joinToString("\n")
+                return if (logLines.isEmpty()) "ยังไม่มีบันทึกการทำงาน..." else logLines.joinToString("\n")
             }
         }
 
@@ -86,12 +150,12 @@ class WatchdogService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundSafe("กำลังเริ่มต้นระบบเฝ้าดู...")
+        startForegroundSafe("กำลังเริ่มต้น Watchdog...")
         acquireWakeLock()
 
         if (!isRunning) {
             isRunning = true
-            appendLog("=== เริ่มการทำงาน Watchdog ===")
+            appendLog("=== เริ่มระบบ Watchdog v2.0 ===")
             onUpdateListener?.invoke()
             workerThread = thread(name = "RblxWatchdogLoop") { runLoop() }
         }
@@ -99,20 +163,6 @@ class WatchdogService : Service() {
     }
 
     private fun runLoop() {
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val packagesRaw = prefs.getString("packages", "com.roblox.client") ?: "com.roblox.client"
-        val packages = packagesRaw.split(Regex("[\\s,]+")).filter { it.isNotBlank() }
-        val placeId = prefs.getString("place_id", "2753915549") ?: ""
-        val privateLink = prefs.getString("private_link", "") ?: ""
-        val checkIntervalSec = prefs.getInt("check_interval", 15).coerceAtLeast(5)
-        val afkIntervalSec = prefs.getInt("afk_interval", 600).coerceAtLeast(0)
-        val minRamMb = prefs.getInt("min_ram_mb", 350).coerceAtLeast(0)
-        val publicFallback = prefs.getBoolean("public_fallback", true)
-
-        val coords = (prefs.getString("tap_coords", "500,500") ?: "500,500").split(",")
-        val baseX = coords.getOrNull(0)?.trim()?.toIntOrNull() ?: 500
-        val baseY = coords.getOrNull(1)?.trim()?.toIntOrNull() ?: 500
-
         val failCounts = mutableMapOf<String, Int>()
         var lastAfkMs = System.currentTimeMillis()
 
@@ -123,47 +173,78 @@ class WatchdogService : Service() {
 
         while (isRunning) {
             try {
-                // 1. ตรวจสอบ RAM คงเหลือ
+                val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val checkIntervalSec = prefs.getInt("check_interval", 20).coerceAtLeast(5)
+                val afkIntervalSec = prefs.getInt("afk_interval", 600).coerceAtLeast(0)
+                val minRamMb = prefs.getInt("min_ram_mb", 350).coerceAtLeast(0)
+                val publicFallback = prefs.getBoolean("public_fallback", true)
+
+                val allSessions = loadSessions(this)
+                val activeSessions = allSessions.filter { it.enabled && it.packageName.isNotBlank() }
+
+                for (s in allSessions) {
+                    if (!s.enabled) sessionStates[s.id] = "Paused"
+                }
+
+                if (activeSessions.isEmpty()) {
+                    updateNotification("ไม่มี Session ที่เปิดใช้งาน")
+                    onUpdateListener?.invoke()
+                    Thread.sleep(checkIntervalSec * 1000L)
+                    continue
+                }
+
+                // 1. ตรวจสอบ RAM
                 if (minRamMb > 0) {
                     val freeRam = getFreeRamMb()
                     if (freeRam in 1 until minRamMb) {
-                        appendLog("RAM ว่างเหลือ ${freeRam}MB -> เคลียร์แคชพื้นหลัง")
+                        appendLog("RAM ว่าง ${freeRam}MB (< ${minRamMb}MB) -> เคลียร์แคช")
                         runRootCommand("am kill-all; sync; echo 3 > /proc/sys/vm/drop_caches")
                     }
                 }
 
-                // 2. ตรวจสอบทีละ Package
+                // 2. ตรวจสอบ Logcat และโปรเซสของแต่ละ Session
                 val recentLog = runRootCommand("logcat -d -t 150")
-                val hasDisconnect = disconnectRegex.containsMatchIn(recentLog)
+                val logLinesList = recentLog.lines()
 
-                for (pkg in packages) {
+                for (session in activeSessions) {
                     if (!isRunning) break
 
-                    val pid = runRootCommand("pidof $pkg").trim()
-                    if (pid.isEmpty()) {
-                        appendLog("พบ $pkg ปิดตัวลง -> สั่ง Rejoin")
-                        relaunchPackage(pkg, placeId, privateLink, publicFallback, failCounts)
+                    val pidRaw = runRootCommand("pidof ${session.packageName}").trim()
+                    if (pidRaw.isEmpty()) {
+                        sessionStates[session.id] = "Rejoining..."
+                        appendLog("[${session.name}] ปิดตัวลง -> สั่ง Rejoin")
+                        relaunchSession(session, publicFallback, failCounts)
                         continue
                     }
 
-                    if (hasDisconnect) {
-                        appendLog("พบสัญญาณ Disconnect ใน Log -> รีสตาร์ท $pkg")
-                        relaunchPackage(pkg, placeId, privateLink, publicFallback, failCounts)
+                    val pids = pidRaw.split(Regex("\\s+")).filter { it.isNotBlank() }
+                    val disconnected = logLinesList.any { line ->
+                        disconnectRegex.containsMatchIn(line) &&
+                            (activeSessions.size == 1 || pids.any { p -> line.contains(p) })
+                    }
+
+                    if (disconnected) {
+                        sessionStates[session.id] = "Rejoining..."
+                        appendLog("[${session.name}] พบสัญญาณหลุด -> รีสตาร์ท")
+                        relaunchSession(session, publicFallback, failCounts)
                         continue
                     }
 
-                    failCounts[pkg] = 0
+                    failCounts[session.id] = 0
+                    sessionStates[session.id] = "Running"
                 }
 
-                updateNotification("กำลังเฝ้าดู ${packages.size} แพ็กเกจ (ปกติ)")
+                updateNotification("กำลังคุม ${activeSessions.size} session (ปกติ)")
+                onUpdateListener?.invoke()
 
-                // 3. Anti-AFK สุ่มพิกัดและดีเลย์เล็กน้อย
+                // 3. Anti-AFK (แตะสุ่มพิกัดรอบจุดของ Session แรกที่เปิดอยู่)
                 if (afkIntervalSec > 0) {
                     val now = System.currentTimeMillis()
                     if (now - lastAfkMs >= afkIntervalSec * 1000L) {
-                        val rx = (baseX + Random.nextInt(-25, 26)).coerceAtLeast(10)
-                        val ry = (baseY + Random.nextInt(-25, 26)).coerceAtLeast(10)
-                        Thread.sleep(Random.nextLong(1000L, 3000L))
+                        val target = activeSessions.first()
+                        val rx = (target.tapX + Random.nextInt(-25, 26)).coerceAtLeast(10)
+                        val ry = (target.tapY + Random.nextInt(-25, 26)).coerceAtLeast(10)
+                        Thread.sleep(Random.nextLong(1000L, 2500L))
                         runRootCommand("input tap $rx $ry")
                         appendLog("Anti-AFK: แตะพิกัด ($rx, $ry)")
                         lastAfkMs = System.currentTimeMillis()
@@ -184,37 +265,40 @@ class WatchdogService : Service() {
         }
     }
 
-    private fun relaunchPackage(
-        pkg: String,
-        placeId: String,
-        privateLink: String,
+    private fun relaunchSession(
+        session: SessionItem,
         publicFallback: Boolean,
         failCounts: MutableMap<String, Int>
     ) {
-        val fails = failCounts.getOrDefault(pkg, 0)
-        val usePrivate = privateLink.isNotBlank() && (!publicFallback || fails < 3)
+        val fails = failCounts.getOrDefault(session.id, 0)
+        val usePrivate = session.privateLink.isNotBlank() && (!publicFallback || fails < 3)
         val targetUri = when {
-            usePrivate -> privateLink
-            placeId.isNotBlank() -> "roblox://experiences/start?placeId=$placeId"
+            usePrivate -> session.privateLink
+            session.placeId.isNotBlank() -> "roblox://experiences/start?placeId=${session.placeId}"
             else -> ""
         }
 
         if (targetUri.isBlank()) {
-            appendLog("ข้าม $pkg: ไม่ได้ตั้งค่า Place ID หรือ Private Link")
+            sessionStates[session.id] = "Missing Place ID"
+            appendLog("[${session.name}] ข้าม: ยังไม่ได้ใส่ Place ID หรือ VIP Link")
             return
         }
 
-        updateNotification("กำลัง Rejoin: $pkg")
-        runRootCommand("am force-stop $pkg")
+        updateNotification("กำลัง Rejoin: ${session.name}")
+        onUpdateListener?.invoke()
+
+        runRootCommand("am force-stop ${session.packageName}")
         Thread.sleep(2000L)
         runRootCommand("logcat -c")
 
         val safeUri = targetUri.replace("\"", "\\\"")
-        runRootCommand("am start -a android.intent.action.VIEW -p $pkg -d \"$safeUri\"")
-        failCounts[pkg] = fails + 1
+        runRootCommand("am start -a android.intent.action.VIEW -p ${session.packageName} -d \"$safeUri\"")
+        failCounts[session.id] = fails + 1
 
-        appendLog("เปิด $pkg (${if (usePrivate) "VIP Link" else "Place $placeId"}) รอโหลด 25 วิ")
+        appendLog("[${session.name}] เปิด ${if (usePrivate) "VIP Link" else "Place ${session.placeId}"} รอโหลด 25 วิ")
         Thread.sleep(25_000L)
+        sessionStates[session.id] = "Running"
+        onUpdateListener?.invoke()
     }
 
     private fun getFreeRamMb(): Int {
@@ -275,9 +359,10 @@ class WatchdogService : Service() {
         isRunning = false
         workerThread?.interrupt()
         workerThread = null
+        sessionStates.clear()
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
-        appendLog("=== หยุดการทำงาน Watchdog ===")
+        appendLog("=== หยุดระบบ Watchdog ===")
         onUpdateListener?.invoke()
         super.onDestroy()
     }
