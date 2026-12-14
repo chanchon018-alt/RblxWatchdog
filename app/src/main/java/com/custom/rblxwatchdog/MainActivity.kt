@@ -4,11 +4,14 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -34,8 +37,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var llSessionList: LinearLayout
     private lateinit var headerButtons: LinearLayout
 
+    private lateinit var tvRamBadge: TextView
     private lateinit var btnStartAll: TextView
+    private lateinit var btnBatchTop: TextView
     private lateinit var btnAddTop: TextView
+    private lateinit var btnBatchEmpty: TextView
     private lateinit var btnNewSessionEmpty: TextView
 
     private lateinit var ivNavSessions: ImageView
@@ -44,11 +50,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvNavSettings: TextView
 
     private lateinit var swAutoBoot: SwitchCompat
+    private lateinit var swFloatingOverlay: SwitchCompat
     private lateinit var tvConfigSummary: TextView
     private lateinit var tvRootSummary: TextView
     private lateinit var tvRootBadge: TextView
 
-    private var currentTab = 0
     private var rootCheckedOk: Boolean? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -66,6 +72,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         WatchdogService.onUpdateListener = { runOnUiThread { refreshAll() } }
         refreshAll()
+        refreshRamHeader()
     }
 
     override fun onPause() {
@@ -81,8 +88,11 @@ class MainActivity : AppCompatActivity() {
         llSessionList = findViewById(R.id.llSessionList)
         headerButtons = findViewById(R.id.headerButtons)
 
+        tvRamBadge = findViewById(R.id.tvRamBadge)
         btnStartAll = findViewById(R.id.btnStartAll)
+        btnBatchTop = findViewById(R.id.btnBatchTop)
         btnAddTop = findViewById(R.id.btnAddTop)
+        btnBatchEmpty = findViewById(R.id.btnBatchEmpty)
         btnNewSessionEmpty = findViewById(R.id.btnNewSessionEmpty)
 
         ivNavSessions = findViewById(R.id.ivNavSessions)
@@ -91,6 +101,7 @@ class MainActivity : AppCompatActivity() {
         tvNavSettings = findViewById(R.id.tvNavSettings)
 
         swAutoBoot = findViewById(R.id.swAutoBoot)
+        swFloatingOverlay = findViewById(R.id.swFloatingOverlay)
         tvConfigSummary = findViewById(R.id.tvConfigSummary)
         tvRootSummary = findViewById(R.id.tvRootSummary)
         tvRootBadge = findViewById(R.id.tvRootBadge)
@@ -98,11 +109,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyDarkStyles() {
         val blue = Color.parseColor("#1D7BF2")
+        val indigo = Color.parseColor("#4F46E5")
         val cardBg = Color.parseColor("#161619")
         val cardBorder = Color.parseColor("#26262B")
 
         findViewById<TextView>(R.id.ivEmptyBadge).background = roundedBg(blue, 18f)
-        btnNewSessionEmpty.background = roundedBg(blue, 12f)
+        btnBatchEmpty.background = roundedBg(blue, 12f)
+        btnNewSessionEmpty.background = roundedBg(Color.parseColor("#27272A"), 12f, cardBorder)
+        btnBatchTop.background = roundedBg(indigo, 10f)
         btnAddTop.background = roundedBg(blue, 10f)
 
         findViewById<TextView>(R.id.ivAvatarBadge).background = roundedBg(Color.parseColor("#27272A"), 23f, cardBorder)
@@ -118,6 +132,8 @@ class MainActivity : AppCompatActivity() {
 
         btnNewSessionEmpty.setOnClickListener { showSessionEditorDialog(null) }
         btnAddTop.setOnClickListener { showSessionEditorDialog(null) }
+        btnBatchEmpty.setOnClickListener { showBatchCreateDialog() }
+        btnBatchTop.setOnClickListener { showBatchCreateDialog() }
 
         btnStartAll.setOnClickListener {
             val prefs = getSharedPreferences(WatchdogService.PREFS_NAME, Context.MODE_PRIVATE)
@@ -126,6 +142,10 @@ class MainActivity : AppCompatActivity() {
                 stopService(Intent(this, WatchdogService::class.java))
             } else {
                 requestNotifPermissionIfNeeded()
+                if (prefs.getBoolean("floating_overlay", true) && !Settings.canDrawOverlays(this)) {
+                    Toast.makeText(this, "กรุณาอนุญาต 'แสดงทับแอพอื่น' เพื่อใช้ปุ่มลอยสลับจอ", Toast.LENGTH_LONG).show()
+                    requestOverlayPermission()
+                }
                 prefs.edit().putBoolean("was_running", true).apply()
                 ContextCompat.startForegroundService(this, Intent(this, WatchdogService::class.java))
             }
@@ -138,16 +158,21 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putBoolean("auto_boot", isChecked).apply()
         }
 
-        findViewById<LinearLayout>(R.id.cardStatus).setOnClickListener {
-            checkRootSilently(showToast = true)
+        swFloatingOverlay.isChecked = prefs.getBoolean("floating_overlay", true)
+        swFloatingOverlay.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean("floating_overlay", isChecked).apply()
+            if (isChecked && !Settings.canDrawOverlays(this)) {
+                requestOverlayPermission()
+            }
         }
+
+        findViewById<LinearLayout>(R.id.cardStatus).setOnClickListener { checkRootSilently(showToast = true) }
         findViewById<LinearLayout>(R.id.rowWatchdogConfig).setOnClickListener { showWatchdogConfigDialog() }
         findViewById<LinearLayout>(R.id.rowLiveLogs).setOnClickListener { showLogsDialog() }
         findViewById<LinearLayout>(R.id.rowDeviceInfo).setOnClickListener { showDeviceInfoDialog() }
     }
 
     private fun selectTab(index: Int) {
-        currentTab = index
         tabSessions.visibility = if (index == 0) View.VISIBLE else View.GONE
         tabSettings.visibility = if (index == 1) View.VISIBLE else View.GONE
 
@@ -159,6 +184,13 @@ class MainActivity : AppCompatActivity() {
 
         ivNavSettings.setColorFilter(if (index == 1) activeBlue else inactiveGray)
         tvNavSettings.setTextColor(if (index == 1) Color.WHITE else inactiveGray)
+    }
+
+    private fun refreshRamHeader() {
+        thread {
+            val summary = WatchdogService.getRamUsageSummary()
+            runOnUiThread { tvRamBadge.text = summary }
+        }
     }
 
     private fun refreshAll() {
@@ -177,140 +209,387 @@ class MainActivity : AppCompatActivity() {
             btnStartAll.background = roundedBg(Color.parseColor("#16A34A"), 10f)
         }
 
-        renderSessionCards(sessions)
+        renderSessionGrid(sessions)
         refreshSettingsSummary()
     }
 
-    private fun renderSessionCards(sessions: MutableList<SessionItem>) {
+    private fun renderSessionGrid(sessions: MutableList<SessionItem>) {
         llSessionList.removeAllViews()
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val cols = if (isLandscape) 3 else 2
+
+        var idx = 0
+        while (idx < sessions.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(10) }
+            }
+
+            for (c in 0 until cols) {
+                if (idx < sessions.size) {
+                    val card = createGridCard(sessions[idx], isLastInRow = (c == cols - 1))
+                    row.addView(card)
+                    idx++
+                } else {
+                    val spacer = View(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+                    }
+                    row.addView(spacer)
+                }
+            }
+            llSessionList.addView(row)
+        }
+    }
+
+    private fun createGridCard(session: SessionItem, isLastInRow: Boolean): LinearLayout {
         val cardBg = Color.parseColor("#161619")
         val cardBorder = Color.parseColor("#26262B")
 
-        for (session in sessions) {
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = roundedBg(cardBg, 16f, cardBorder)
-                setPadding(dp(16), dp(14), dp(16), dp(14))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(12) }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(cardBg, 14f, cardBorder)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (!isLastInRow) marginEnd = dp(10)
             }
+        }
 
-            // แถวบน: ชื่อ + สถานะ + สวิตช์เปิด/ปิด
-            val topRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+        // Top Row: Name + Switch
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val tvName = TextView(this).apply {
+            text = session.name
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val swEnable = SwitchCompat(this).apply {
+            isChecked = session.enabled
+            scaleX = 0.85f
+            scaleY = 0.85f
+            setOnCheckedChangeListener { _, checked ->
+                val updated = WatchdogService.loadSessions(this@MainActivity).map {
+                    if (it.id == session.id) it.copy(enabled = checked) else it
+                }
+                WatchdogService.saveSessions(this@MainActivity, updated)
+                refreshAll()
             }
+        }
+        topRow.addView(tvName)
+        topRow.addView(swEnable)
+        card.addView(topRow)
 
-            val titleCol = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        // Package + User ID
+        val userTag = if (session.userId > 0) " [U${session.userId}]" else ""
+        val tvPkg = TextView(this).apply {
+            text = "${session.packageName}$userTag"
+            setTextColor(Color.parseColor("#8E8E93"))
+            textSize = 11f
+            maxLines = 1
+        }
+        card.addView(tvPkg)
+
+        // Status Box (สไตล์พรีวิวการ์ด)
+        val stateText = when {
+            !session.enabled -> "Paused"
+            !WatchdogService.isRunning -> "Stopped"
+            else -> WatchdogService.sessionStates[session.id] ?: "Watching..."
+        }
+        val stateColor = when (stateText) {
+            "Running" -> "#22C55E"
+            "Rejoining..." -> "#F59E0B"
+            else -> "#71717A"
+        }
+        val mapInfo = when {
+            session.privateLink.isNotBlank() -> "VIP Link"
+            session.placeId.isNotBlank() -> "Place: ${session.placeId}"
+            else -> "ยังไม่ตั้งแมพ"
+        }
+
+        val statusBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = roundedBg(Color.parseColor("#0D0D10"), 10f, Color.parseColor("#222226"))
+            setPadding(dp(8), dp(14), dp(8), dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(8)
             }
-
-            val tvName = TextView(this).apply {
-                text = session.name
-                setTextColor(Color.WHITE)
-                textSize = 16f
-                setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                Toast.makeText(this@MainActivity, "กำลังสลับไป ${session.name}...", Toast.LENGTH_SHORT).show()
+                thread { WatchdogService.bringSessionToFront(session) }
             }
+        }
 
-            val tvPkg = TextView(this).apply {
-                text = session.packageName
-                setTextColor(Color.parseColor("#8E8E93"))
-                textSize = 12f
-            }
+        statusBox.addView(TextView(this).apply {
+            text = "● $stateText"
+            setTextColor(Color.parseColor(stateColor))
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+        })
+        statusBox.addView(TextView(this).apply {
+            text = mapInfo
+            setTextColor(Color.parseColor("#A1A1AA"))
+            textSize = 11f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(3) }
+        })
+        card.addView(statusBox)
 
-            titleCol.addView(tvName)
-            titleCol.addView(tvPkg)
+        // Action Row: Open / Restart / Edit / Del
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
 
-            val swEnable = SwitchCompat(this).apply {
-                isChecked = session.enabled
-                setOnCheckedChangeListener { _, checked ->
-                    val updated = WatchdogService.loadSessions(this@MainActivity).map {
-                        if (it.id == session.id) it.copy(enabled = checked) else it
+        actionRow.addView(makeSmallBtn("Open", "#1D7BF2") {
+            thread { WatchdogService.bringSessionToFront(session) }
+        })
+        actionRow.addView(makeSmallBtn("Rejoin", "#D97706") {
+            Toast.makeText(this, "สั่งรีสตาร์ท ${session.name}", Toast.LENGTH_SHORT).show()
+            thread { WatchdogService.forceRestartSingleSession(session) }
+        })
+        actionRow.addView(makeSmallBtn("Edit", "#3F3F46") {
+            showSessionEditorDialog(session)
+        })
+
+        val btnDel = TextView(this).apply {
+            text = "✕"
+            setTextColor(Color.parseColor("#EF4444"))
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(6), dp(4), dp(2), dp(4))
+            setOnClickListener {
+                MaterialAlertDialogBuilder(this@MainActivity)
+                    .setTitle("ลบ ${session.name}?")
+                    .setPositiveButton("ลบ") { _, _ ->
+                        val rem = WatchdogService.loadSessions(this@MainActivity)
+                            .filterNot { it.id == session.id }
+                        WatchdogService.saveSessions(this@MainActivity, rem)
+                        refreshAll()
                     }
-                    WatchdogService.saveSessions(this@MainActivity, updated)
-                    refreshAll()
-                }
+                    .setNegativeButton("ยกเลิก", null)
+                    .show()
             }
+        }
+        actionRow.addView(btnDel)
+        card.addView(actionRow)
 
-            topRow.addView(titleCol)
-            topRow.addView(swEnable)
-            card.addView(topRow)
+        return card
+    }
 
-            // รายละเอียดแมพ & สถานะ
-            val stateText = when {
-                !session.enabled -> "Paused"
-                !WatchdogService.isRunning -> "Stopped"
-                else -> WatchdogService.sessionStates[session.id] ?: "Watching..."
+    private fun makeSmallBtn(label: String, colorHex: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = roundedBg(Color.parseColor(colorHex), 7f)
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(4)
             }
-            val stateColor = when (stateText) {
-                "Running" -> "#22C55E"
-                "Rejoining..." -> "#F59E0B"
-                else -> "#71717A"
-            }
-
-            val targetDesc = when {
-                session.privateLink.isNotBlank() -> "VIP Link"
-                session.placeId.isNotBlank() -> "Place ID: ${session.placeId}"
-                else -> "ยังไม่ได้ตั้งแมพ"
-            }
-
-            val infoRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(10) }
-            }
-
-            val tvMeta = TextView(this).apply {
-                text = "● $stateText  •  $targetDesc"
-                setTextColor(Color.parseColor(stateColor))
-                textSize = 12f
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-
-            val btnEdit = TextView(this).apply {
-                text = "Edit"
-                setTextColor(Color.parseColor("#3B82F6"))
-                textSize = 13f
-                setTypeface(null, Typeface.BOLD)
-                setPadding(dp(10), dp(4), dp(10), dp(4))
-                setOnClickListener { showSessionEditorDialog(session) }
-            }
-
-            val btnDelete = TextView(this).apply {
-                text = "Delete"
-                setTextColor(Color.parseColor("#EF4444"))
-                textSize = 13f
-                setTypeface(null, Typeface.BOLD)
-                setPadding(dp(10), dp(4), dp(4), dp(4))
-                setOnClickListener {
-                    MaterialAlertDialogBuilder(this@MainActivity)
-                        .setTitle("ลบ Session นี้?")
-                        .setMessage("ต้องการลบ \"${session.name}\" ออกจากรายการหรือไม่")
-                        .setPositiveButton("ลบ") { _, _ ->
-                            val remaining = WatchdogService.loadSessions(this@MainActivity)
-                                .filterNot { it.id == session.id }
-                            WatchdogService.saveSessions(this@MainActivity, remaining)
-                            refreshAll()
-                        }
-                        .setNegativeButton("ยกเลิก", null)
-                        .show()
-                }
-            }
-
-            infoRow.addView(tvMeta)
-            infoRow.addView(btnEdit)
-            infoRow.addView(btnDelete)
-            card.addView(infoRow)
-
-            llSessionList.addView(card)
+            setOnClickListener { onClick() }
         }
     }
+
+    // ==================== BATCH CREATE (เพิ่มรวดเดียว 5 จอ) ====================
+
+    private fun showBatchCreateDialog() {
+        val options = arrayOf(
+            "1. สแกนตัว Noka / Roblox แยกแพ็กเกจทั้งหมดในเครื่อง (แนะนำ)",
+            "2. ใช้ Noka ตัวเดียวสร้าง 5 จอ (ทดลอง Android Multi-User)",
+            "3. สร้าง 5 การ์ดเรียงแพ็กเกจเอง (เช่น free.noka0 ถึง free.noka4)"
+        )
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("เพิ่มหลายจอพร้อมกัน")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> autoScanClonedPackages()
+                    1 -> showSingleAppMultiUserDialog()
+                    2 -> showManualSequentialDialog()
+                }
+            }
+            .setNegativeButton("ยกเลิก", null)
+            .show()
+    }
+
+    private fun autoScanClonedPackages() {
+        Toast.makeText(this, "กำลังสแกนหา Noka / Roblox ในเครื่อง...", Toast.LENGTH_SHORT).show()
+        thread {
+            val out = WatchdogService.runRootCommand("pm list packages -3")
+            val found = out.lines()
+                .map { it.trim().removePrefix("package:") }
+                .filter {
+                    it.contains("noka", ignoreCase = true) ||
+                        it.contains("roblox", ignoreCase = true) ||
+                        it.contains("arceus", ignoreCase = true) ||
+                        it.contains("codex", ignoreCase = true) ||
+                        it.contains("delta", ignoreCase = true)
+                }
+                .distinct()
+                .sorted()
+
+            runOnUiThread {
+                if (found.isEmpty()) {
+                    Toast.makeText(this, "ไม่พบแพ็กเกจ Noka หรือ Roblox ในเครื่อง", Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                promptPlaceIdAndAddPackages(found)
+            }
+        }
+    }
+
+    private fun promptPlaceIdAndAddPackages(pkgs: List<String>) {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(8))
+        }
+        val etPlace = addDialogInput(container, "Place ID ที่จะใช้ร่วมกันทั้ง ${pkgs.size} จอ", "2753915549", InputType.TYPE_CLASS_NUMBER)
+        val etVip = addDialogInput(container, "VIP / Private Link (ไม่ใส่ได้)", "", InputType.TYPE_TEXT_VARIATION_URI)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("พบทั้งหมด ${pkgs.size} แพ็กเกจ")
+            .setMessage(pkgs.joinToString("\n"))
+            .setView(container)
+            .setPositiveButton("สร้างทั้งหมด ${pkgs.size} จอ") { _, _ ->
+                val list = WatchdogService.loadSessions(this)
+                val placeId = etPlace.text.toString().trim()
+                val vip = etVip.text.toString().trim()
+                pkgs.forEachIndexed { i, pkg ->
+                    if (list.none { it.packageName == pkg && it.userId == 0 }) {
+                        list.add(
+                            SessionItem(
+                                name = "Noka ${i + 1}",
+                                packageName = pkg,
+                                placeId = placeId,
+                                privateLink = vip,
+                                userId = 0,
+                                enabled = true
+                            )
+                        )
+                    }
+                }
+                WatchdogService.saveSessions(this, list)
+                refreshAll()
+                Toast.makeText(this, "เพิ่มครบ ${pkgs.size} จอเรียบร้อย", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("ยกเลิก", null)
+            .show()
+    }
+
+    private fun showSingleAppMultiUserDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(8))
+        }
+        val etPkg = addDialogInput(container, "Package Name ตัวหลักที่จะใช้แยกจอ", "free.noka0")
+        val etCount = addDialogInput(container, "จำนวนจอ (เช่น 5)", "5", InputType.TYPE_CLASS_NUMBER)
+        val etPlace = addDialogInput(container, "Place ID", "2753915549", InputType.TYPE_CLASS_NUMBER)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("ทดลองใช้ 1 แอพแยกหลายจอ (Multi-User)")
+            .setView(container)
+            .setPositiveButton("เริ่มสร้าง Multi-User") { _, _ ->
+                val pkg = etPkg.text.toString().trim().ifEmpty { "free.noka0" }
+                val count = (etCount.text.toString().toIntOrNull() ?: 5).coerceIn(2, 10)
+                val placeId = etPlace.text.toString().trim()
+
+                Toast.makeText(this, "กำลังสั่ง Root สร้าง User ใหม่...", Toast.LENGTH_SHORT).show()
+                thread {
+                    val (userIds, report) = WatchdogService.setupMultiUsersForPackage(pkg, count)
+                    runOnUiThread {
+                        val list = WatchdogService.loadSessions(this)
+                        userIds.forEachIndexed { idx, uid ->
+                            if (list.none { it.packageName == pkg && it.userId == uid }) {
+                                list.add(
+                                    SessionItem(
+                                        name = "Noka #${idx + 1}",
+                                        packageName = pkg,
+                                        placeId = placeId,
+                                        privateLink = "",
+                                        userId = uid,
+                                        enabled = true
+                                    )
+                                )
+                            }
+                        }
+                        WatchdogService.saveSessions(this, list)
+                        refreshAll()
+
+                        val title = if (userIds.size >= count) {
+                            "สร้างสำเร็จครบ ${userIds.size} จอ!"
+                        } else {
+                            "รอมสร้างได้แค่ ${userIds.size} จอ (Redfinger ล็อก Multi-User)"
+                        }
+                        MaterialAlertDialogBuilder(this)
+                            .setTitle(title)
+                            .setMessage("$report\n\nหากรอมล็อก Multi-User แนะนำให้ลงไฟล์ Noka ตัวโคลนแยกแพ็กเกจ (noka0–noka4) แล้วใช้โหมดสแกนแทนครับ")
+                            .setPositiveButton("รับทราบ", null)
+                            .show()
+                    }
+                }
+            }
+            .setNegativeButton("ยกเลิก", null)
+            .show()
+    }
+
+    private fun showManualSequentialDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(8))
+        }
+        val etPrefix = addDialogInput(container, "ชื่อนำหน้า Package (ระบบจะต่อเลข 0,1,2...)", "free.noka")
+        val etCount = addDialogInput(container, "จำนวนจอที่ต้องการสร้าง", "5", InputType.TYPE_CLASS_NUMBER)
+        val etPlace = addDialogInput(container, "Place ID", "2753915549", InputType.TYPE_CLASS_NUMBER)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("สร้างการ์ดเรียงแพ็กเกจ")
+            .setView(container)
+            .setPositiveButton("สร้างเลย") { _, _ ->
+                val prefix = etPrefix.text.toString().trim().ifEmpty { "free.noka" }
+                val count = (etCount.text.toString().toIntOrNull() ?: 5).coerceIn(1, 15)
+                val placeId = etPlace.text.toString().trim()
+                val list = WatchdogService.loadSessions(this)
+                for (i in 0 until count) {
+                    val pkg = "$prefix$i"
+                    if (list.none { it.packageName == pkg && it.userId == 0 }) {
+                        list.add(
+                            SessionItem(
+                                name = "Noka ${i + 1}",
+                                packageName = pkg,
+                                placeId = placeId,
+                                privateLink = "",
+                                userId = 0,
+                                enabled = true
+                            )
+                        )
+                    }
+                }
+                WatchdogService.saveSessions(this, list)
+                refreshAll()
+            }
+            .setNegativeButton("ยกเลิก", null)
+            .show()
+    }
+
+    // ==================== SINGLE SESSION EDITOR ====================
 
     private fun showSessionEditorDialog(existing: SessionItem?) {
         val scroll = ScrollView(this)
@@ -335,30 +614,17 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(btnPickApp)
 
-        val etName = addDialogInput(container, "ชื่อ Session", existing?.name ?: "Roblox 1")
-        val etPkg = addDialogInput(container, "Package Name", existing?.packageName ?: "com.roblox.client")
-        val etPlace = addDialogInput(
-            container,
-            "Place ID (แมพหลัก / สำรอง)",
-            existing?.placeId ?: "2753915549",
-            InputType.TYPE_CLASS_NUMBER
-        )
-        val etVip = addDialogInput(
-            container,
-            "Private / VIP Server Link (ไม่ใส่ได้)",
-            existing?.privateLink ?: "",
-            InputType.TYPE_TEXT_VARIATION_URI
-        )
-        val etCoords = addDialogInput(
-            container,
-            "พิกัดแตะกัน AFK (X,Y)",
-            if (existing != null) "${existing.tapX},${existing.tapY}" else "500,500"
-        )
+        val etName = addDialogInput(container, "ชื่อ Session", existing?.name ?: "Noka 1")
+        val etPkg = addDialogInput(container, "Package Name", existing?.packageName ?: "free.noka0")
+        val etUserId = addDialogInput(container, "Android User ID (ปกติใส่ 0)", (existing?.userId ?: 0).toString(), InputType.TYPE_CLASS_NUMBER)
+        val etPlace = addDialogInput(container, "Place ID (แมพหลัก / สำรอง)", existing?.placeId ?: "2753915549", InputType.TYPE_CLASS_NUMBER)
+        val etVip = addDialogInput(container, "Private / VIP Server Link (ไม่ใส่ได้)", existing?.privateLink ?: "", InputType.TYPE_TEXT_VARIATION_URI)
+        val etCoords = addDialogInput(container, "พิกัดแตะกัน AFK (X,Y)", if (existing != null) "${existing.tapX},${existing.tapY}" else "500,500")
 
         btnPickApp.setOnClickListener {
             showAppPickerDialog { pkg, label ->
                 etPkg.setText(pkg)
-                if (etName.text.isNullOrBlank() || etName.text.toString().startsWith("Roblox")) {
+                if (etName.text.isNullOrBlank() || etName.text.toString().startsWith("Noka")) {
                     etName.setText(label)
                 }
             }
@@ -371,7 +637,8 @@ class MainActivity : AppCompatActivity() {
                 val coords = etCoords.text.toString().split(",")
                 val tx = coords.getOrNull(0)?.trim()?.toIntOrNull() ?: 500
                 val ty = coords.getOrNull(1)?.trim()?.toIntOrNull() ?: 500
-                val pkg = etPkg.text.toString().trim().ifEmpty { "com.roblox.client" }
+                val pkg = etPkg.text.toString().trim().ifEmpty { "free.noka0" }
+                val uid = etUserId.text.toString().toIntOrNull()?.coerceAtLeast(0) ?: 0
                 val name = etName.text.toString().trim().ifEmpty { pkg }
 
                 val list = WatchdogService.loadSessions(this)
@@ -384,6 +651,7 @@ class MainActivity : AppCompatActivity() {
                             privateLink = etVip.text.toString().trim(),
                             tapX = tx,
                             tapY = ty,
+                            userId = uid,
                             enabled = true
                         )
                     )
@@ -396,7 +664,8 @@ class MainActivity : AppCompatActivity() {
                             placeId = etPlace.text.toString().trim(),
                             privateLink = etVip.text.toString().trim(),
                             tapX = tx,
-                            tapY = ty
+                            tapY = ty,
+                            userId = uid
                         )
                     }
                 }
@@ -424,10 +693,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // ดันแอพที่มีคำว่า roblox ขึ้นด้านบนสุด
             val sorted = pkgs.distinct().sortedWith(
-                compareByDescending<String> { it.contains("roblox", ignoreCase = true) }
-                    .thenBy { it }
+                compareByDescending<String> {
+                    it.contains("noka", ignoreCase = true) || it.contains("roblox", ignoreCase = true)
+                }.thenBy { it }
             )
 
             val labels = sorted.map { pkg ->
@@ -442,13 +711,12 @@ class MainActivity : AppCompatActivity() {
 
             runOnUiThread {
                 if (sorted.isEmpty()) {
-                    Toast.makeText(this, "ไม่พบรายชื่อแอพ (กรุณาเช็กสิทธิ์ Root)", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "ไม่พบรายชื่อแอพ", Toast.LENGTH_SHORT).show()
                     return@runOnUiThread
                 }
-                val displayItems = labels.map { it.first }.toTypedArray()
                 MaterialAlertDialogBuilder(this)
                     .setTitle("เลือกแอพเป้าหมาย")
-                    .setItems(displayItems) { _, which ->
+                    .setItems(labels.map { it.first }.toTypedArray()) { _, which ->
                         onPicked(sorted[which], labels[which].second)
                     }
                     .setNegativeButton("ปิด", null)
@@ -464,24 +732,9 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(20), dp(16), dp(20), dp(8))
         }
 
-        val etCheck = addDialogInput(
-            container,
-            "เช็กสถานะทุก (วินาที)",
-            prefs.getInt("check_interval", 20).toString(),
-            InputType.TYPE_CLASS_NUMBER
-        )
-        val etAfk = addDialogInput(
-            container,
-            "แตะกัน AFK ทุก (วินาที, 0 = ปิด)",
-            prefs.getInt("afk_interval", 600).toString(),
-            InputType.TYPE_CLASS_NUMBER
-        )
-        val etRam = addDialogInput(
-            container,
-            "เกณฑ์เคลียร์ RAM ว่างต่ำกว่า (MB, 0 = ปิด)",
-            prefs.getInt("min_ram_mb", 350).toString(),
-            InputType.TYPE_CLASS_NUMBER
-        )
+        val etCheck = addDialogInput(container, "เช็กสถานะทุก (วินาที)", prefs.getInt("check_interval", 20).toString(), InputType.TYPE_CLASS_NUMBER)
+        val etAfk = addDialogInput(container, "แตะกัน AFK ทุก (วินาที, 0 = ปิด)", prefs.getInt("afk_interval", 600).toString(), InputType.TYPE_CLASS_NUMBER)
+        val etRam = addDialogInput(container, "เกณฑ์เคลียร์ RAM ว่างต่ำกว่า (MB, 0 = ปิด)", prefs.getInt("min_ram_mb", 350).toString(), InputType.TYPE_CLASS_NUMBER)
         val swFallback = SwitchCompat(this).apply {
             text = "สลับเข้า Public Place ID หาก VIP ล้มเหลว 3 ครั้ง"
             setTextColor(Color.WHITE)
@@ -528,20 +781,27 @@ class MainActivity : AppCompatActivity() {
     private fun showDeviceInfoDialog() {
         thread {
             val idOut = WatchdogService.runRootCommand("id").trim()
-            val memRaw = WatchdogService.runRootCommand("grep -iE 'MemTotal|MemAvailable' /proc/meminfo")
+            val maxUsers = WatchdogService.runRootCommand("pm get-max-users").trim()
+            val usersList = WatchdogService.runRootCommand("pm list users").trim()
+            val memRaw = WatchdogService.runRootCommand("grep -iE 'MemTotal|MemAvailable' /proc/meminfo").trim()
             val abi = Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"
             val info = buildString {
                 appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
                 appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
                 appendLine("CPU ABI: $abi")
                 appendLine("Root: ${if (idOut.contains("uid=0")) "Granted (uid=0)" else "Not available"}")
+                appendLine("Overlay Permission: ${if (Settings.canDrawOverlays(this@MainActivity)) "Granted" else "Not granted"}")
+                appendLine()
+                appendLine("Multi-User Check:")
+                appendLine(maxUsers.ifBlank { "Unavailable" })
+                appendLine(usersList.ifBlank { "" })
                 appendLine()
                 appendLine("Memory:")
                 append(memRaw.ifBlank { "Unavailable" })
             }
             runOnUiThread {
                 MaterialAlertDialogBuilder(this)
-                    .setTitle("Device info")
+                    .setTitle("Device info & Multi-User")
                     .setMessage(info)
                     .setPositiveButton("ปิด", null)
                     .show()
@@ -634,6 +894,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun requestOverlayPermission() {
+        try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+        } catch (_: Exception) {
+        }
+    }
 
     private fun requestNotifPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
