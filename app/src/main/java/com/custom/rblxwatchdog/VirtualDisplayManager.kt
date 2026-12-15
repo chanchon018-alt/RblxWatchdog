@@ -71,7 +71,6 @@ object VirtualDisplayManager {
     ): VdInstance? {
         instances[sessionId]?.let { return it }
 
-        // คำนวณสัดส่วนให้ตรงกับหน้าจอ Redfinger จริง (ฐาน 720p) เพื่อให้สัมผัสตรงจุดที่สุด
         val dmRes = context.resources.displayMetrics
         val shortSide = min(dmRes.widthPixels, dmRes.heightPixels).coerceAtLeast(1)
         val longSide = max(dmRes.widthPixels, dmRes.heightPixels).coerceAtLeast(1)
@@ -152,7 +151,42 @@ object VirtualDisplayManager {
         )
     }
 
-    // ใช้สำหรับพรีวิวบนการ์ด Dashboard (TextureView)
+    // ค้นหา Task ID ของแอพเป้าหมายแล้วสั่งขยายเต็มกรอบ VirtualDisplay
+    fun maximizeTaskOnDisplay(pkg: String, dispId: Int, width: Int, height: Int): List<Int> {
+        val taskIds = LinkedHashSet<Int>()
+
+        // 1) ค้นหาจาก am stack list (รองรับ Android 9-12)
+        val stackOut = WatchdogService.runRootCommand("am stack list 2>/dev/null")
+        val stackRegex = Regex("taskId=(\\d+):\\s*[^\\n]*${Regex.escape(pkg)}")
+        for (m in stackRegex.findAll(stackOut)) {
+            m.groupValues[1].toIntOrNull()?.let { taskIds.add(it) }
+        }
+
+        // 2) ค้นหาจาก dumpsys activity activities (รองรับ Android 10-15)
+        val dumpOut = WatchdogService.runRootCommand(
+            "dumpsys activity activities 2>/dev/null | grep -E 'Task\\{|TaskRecord\\{' | grep '$pkg'"
+        )
+        val dumpRegex = Regex("#(\\d+)\\b")
+        for (m in dumpRegex.findAll(dumpOut)) {
+            m.groupValues[1].toIntOrNull()?.let { taskIds.add(it) }
+        }
+
+        if (taskIds.isNotEmpty()) {
+            val cmds = StringBuilder()
+            for (tid in taskIds) {
+                cmds.append("am task resizeable $tid 3 2>/dev/null; ")
+                cmds.append("cmd activity task set-windowing-mode $tid 1 2>/dev/null; ")
+                cmds.append("am task resize $tid 0 0 $width $height 2>/dev/null; ")
+                cmds.append("cmd activity task resize $tid 0 0 $width $height 2>/dev/null; ")
+            }
+            WatchdogService.runRootCommand(cmds.toString())
+            WatchdogService.appendLog("ขยายเต็มจอ VD #$dispId -> Task $taskIds (${width}x$height)")
+        } else {
+            WatchdogService.appendLog("ไม่พบ Task ID ของ $pkg สำหรับขยายจอ")
+        }
+        return taskIds.toList()
+    }
+
     @Synchronized
     fun attachSurface(sessionId: String, surfaceTexture: SurfaceTexture): Boolean {
         val inst = instances[sessionId] ?: return false
@@ -173,7 +207,6 @@ object VirtualDisplayManager {
         }
     }
 
-    // ใช้สำหรับหน้าจอเล่นเกมเต็มจอ (SurfaceView - ลดปัญหาจอดำจาก OpenGL/Vulkan)
     @Synchronized
     fun attachDirectSurface(sessionId: String, surface: Surface): Boolean {
         val inst = instances[sessionId] ?: return false
@@ -228,7 +261,7 @@ object VirtualDisplayManager {
     }
 
     @Synchronized
-    fun toggleOrientation(sessionId: String): Pair<Int, Int>? {
+    fun toggleOrientation(sessionId: String, pkg: String? = null): Pair<Int, Int>? {
         val inst = instances[sessionId] ?: return null
         val newW = inst.height
         val newH = inst.width
@@ -254,6 +287,10 @@ object VirtualDisplayManager {
         thread {
             WatchdogService.runRootCommand("wm size reset -d ${inst.displayId} 2>/dev/null")
             enableImeOnDisplay(inst.displayId)
+            if (!pkg.isNullOrBlank()) {
+                Thread.sleep(400L)
+                maximizeTaskOnDisplay(pkg, inst.displayId, newW, newH)
+            }
         }
         return newW to newH
     }
@@ -271,7 +308,7 @@ object VirtualDisplayManager {
         } catch (_: Exception) {
         }
         thread {
-            injectKey(inst.displayId, 224) // KEYCODE_WAKEUP กระตุ้นการวาดเฟรมใหม่
+            injectKey(inst.displayId, 224)
         }
     }
 
@@ -359,7 +396,14 @@ object VirtualDisplayManager {
             val out2 = WatchdogService.runRootCommand(cmdFallback)
             WatchdogService.appendLog("VD #$dispId launch: ${out2.lines().firstOrNull().orEmpty()}")
         } else {
-            WatchdogService.appendLog("VD #$dispId เปิดเต็มจอ ${session.name} สำเร็จ")
+            WatchdogService.appendLog("VD #$dispId เปิด ${session.name} สำเร็จ")
+        }
+
+        // รอหน้าต่างขึ้นแล้วสั่งขยายเต็มกรอบจอเสมือนอัตโนมัติ (แก้กรอบเล็ก Freeform)
+        thread {
+            Thread.sleep(2200L)
+            val cur = instances[session.id] ?: return@thread
+            maximizeTaskOnDisplay(session.packageName, cur.displayId, cur.width, cur.height)
         }
 
         WatchdogService.sessionStartTimes.putIfAbsent(session.id, System.currentTimeMillis())
@@ -393,7 +437,7 @@ object VirtualDisplayManager {
         return next
     }
 
-    // ==================== FAST ROOT INPUT (ระบายบัฟเฟอร์ไม่ให้ค้าง) ====================
+    // ==================== FAST ROOT INPUT (พร้อมดึงโฟกัสคืนจอเสมือน) ====================
 
     @Synchronized
     private fun sendFastInput(cmd: String) {
@@ -403,7 +447,6 @@ object VirtualDisplayManager {
                 val proc = ProcessBuilder("su").redirectErrorStream(true).start()
                 inputProc = proc
                 inputOs = DataOutputStream(proc.outputStream)
-                // อ่านทิ้ง output ในพื้นหลังป้องกัน pipe เต็มแล้วสัมผัสค้าง
                 thread(isDaemon = true, name = "VdInputDrain") {
                     try {
                         val buf = ByteArray(1024)
@@ -439,14 +482,37 @@ object VirtualDisplayManager {
         sendFastInput("input -d $displayId keyevent $keyCode")
     }
 
-    fun injectPaste(displayId: Int) {
-        sendFastInput("input -d $displayId keyevent 279")
+    // ดึงโฟกัสกลับไปจอเสมือนที่ขอบบนกลาง (จุดว่าง) แล้วค่อยส่ง Back / ESC
+    fun injectFocusedKey(displayId: Int, vdWidth: Int, keyCode: Int) {
+        sendFastInput("input -d $displayId tap ${vdWidth / 2} 2")
+        Thread.sleep(140L)
+        sendFastInput("input -d $displayId keyevent $keyCode")
     }
 
-    fun injectText(displayId: Int, rawText: String) {
+    // หลังปิดกล่องพิมพ์แล้ว: แตะกลับช่องกรอกเดิม -> รอโฟกัส -> พิมพ์ข้อความ
+    fun injectTextAt(displayId: Int, x: Int, y: Int, rawText: String) {
+        Thread.sleep(320L)
+        sendFastInput("input -d $displayId tap $x $y")
+        Thread.sleep(240L)
         val safe = rawText
             .replace(" ", "%s")
             .replace("'", "'\\''")
         sendFastInput("input -d $displayId text '$safe'")
+    }
+
+    // หลังปิดกล่องพิมพ์แล้ว: แตะกลับช่องกรอกเดิม -> ส่งทั้ง Ctrl+V และ KEYCODE_PASTE
+    fun injectPasteAt(displayId: Int, x: Int, y: Int) {
+        Thread.sleep(320L)
+        sendFastInput("input -d $displayId tap $x $y")
+        Thread.sleep(240L)
+        sendFastInput("input -d $displayId keycombination 113 50")
+        Thread.sleep(100L)
+        sendFastInput("input -d $displayId keyevent 279")
+    }
+
+    // กดค้างที่ช่องกรอกเดิมเพื่อให้ปุ่ม 'วาง / Paste' ของ Android เด้งขึ้นมาในเกม (ใช้กับภาษาไทยได้ 100%)
+    fun injectLongPressAt(displayId: Int, x: Int, y: Int) {
+        Thread.sleep(320L)
+        sendFastInput("input -d $displayId swipe $x $y $x $y 900")
     }
 }
