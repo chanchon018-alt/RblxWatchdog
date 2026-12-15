@@ -212,7 +212,7 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putBoolean("auto_boot", isChecked).apply()
         }
 
-        swFloatingOverlay.isChecked = prefs.getBoolean("floating_overlay", true)
+        swFloatingOverlay.isChecked = prefs.getBoolean("floating_overlay", false)
         swFloatingOverlay.setOnCheckedChangeListener { _, isChecked ->
             prefs.edit().putBoolean("floating_overlay", isChecked).apply()
             if (isChecked && !Settings.canDrawOverlays(this)) {
@@ -229,7 +229,7 @@ class MainActivity : AppCompatActivity() {
     private fun ensureServiceStarted() {
         val prefs = getSharedPreferences(WatchdogService.PREFS_NAME, Context.MODE_PRIVATE)
         requestNotifPermissionIfNeeded()
-        if (prefs.getBoolean("floating_overlay", true) && !Settings.canDrawOverlays(this)) {
+        if (prefs.getBoolean("floating_overlay", false) && !Settings.canDrawOverlays(this)) {
             Toast.makeText(this, "กรุณาอนุญาต 'แสดงทับแอพอื่น' เพื่อใช้ปุ่มลอย RW", Toast.LENGTH_LONG).show()
             requestOverlayPermission()
         }
@@ -377,7 +377,7 @@ class MainActivity : AppCompatActivity() {
         val previewBox = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(140)
+                dp(145)
             )
             background = roundedBg(
                 if (isActive) Color.parseColor("#000000") else Color.parseColor("#202025"),
@@ -390,7 +390,6 @@ class MainActivity : AppCompatActivity() {
         var showedVisual = false
 
         if (isActive && VirtualDisplayManager.isVirtualDisplayMode(this) && vdDispId != null) {
-            // พรีวิวสดผ่าน TextureView จาก VirtualDisplay
             val tvLive = TextureView(this).apply {
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
@@ -403,7 +402,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {}
                     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                        VirtualDisplayManager.detachSurface(session.id)
+                        VirtualDisplayManager.detachSurface(session.id, surface)
                         return true
                     }
                     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
@@ -411,24 +410,25 @@ class MainActivity : AppCompatActivity() {
             }
             previewBox.addView(tvLive)
 
-            // ป้ายเล็กมุมซ้ายบนบอก VD ID
-            val badge = TextView(this).apply {
-                text = "VD #$vdDispId"
-                setTextColor(Color.WHITE)
-                textSize = 9f
-                setTypeface(null, Typeface.BOLD)
-                background = roundedBg(Color.parseColor("#99000000"), 6f)
-                setPadding(dp(6), dp(2), dp(6), dp(2))
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.TOP or Gravity.START
-                ).apply {
-                    topMargin = dp(6)
-                    marginStart = dp(6)
+            // รักษาสัดส่วนภาพพรีวิวบนการ์ดไม่ให้ยืด
+            previewBox.post {
+                val cw = previewBox.width
+                val ch = previewBox.height
+                val curInst = VirtualDisplayManager.getInstance(session.id) ?: return@post
+                if (cw <= 0 || ch <= 0 || curInst.width <= 0 || curInst.height <= 0) return@post
+                val cRatio = cw.toFloat() / ch.toFloat()
+                val vRatio = curInst.width.toFloat() / curInst.height.toFloat()
+                val tw: Int
+                val th: Int
+                if (cRatio > vRatio) {
+                    th = ch
+                    tw = (ch * vRatio).toInt()
+                } else {
+                    tw = cw
+                    th = (cw / vRatio).toInt()
                 }
+                tvLive.layoutParams = FrameLayout.LayoutParams(tw, th, Gravity.CENTER)
             }
-            previewBox.addView(badge)
             showedVisual = true
         } else if (isActive) {
             val thumbFile = WatchdogService.getThumbFile(this, session.id)
@@ -499,7 +499,6 @@ class MainActivity : AppCompatActivity() {
         }
         card.addView(previewBox)
 
-        // แถบล่างของการ์ด: จุดสี + ชื่อ + เวลาเปิด + เมนู ⋮
         val bottomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
