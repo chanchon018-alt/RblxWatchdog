@@ -39,6 +39,10 @@ class VirtualDisplayActivity : AppCompatActivity() {
     private var autoLaunch = false
     private var launchedOnce = false
 
+    // จดจำพิกัดล่าสุดที่แตะในเกม เพื่อคืนโฟกัสช่องกรอกข้อความหลังปิดหน้าต่างพิมพ์
+    private var lastTapX = -1
+    private var lastTapY = -1
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -60,16 +64,16 @@ class VirtualDisplayActivity : AppCompatActivity() {
             ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
 
-        // ดักปุ่ม Back ของมือถือ/Redfinger ให้ส่งปุ่มย้อนกลับเข้าไปในเกมแทนการปิดหน้า
+        // ดักปุ่ม Back ของเครื่องให้คืนโฟกัสเข้าจอเสมือนแล้วส่งปุ่มย้อนกลับเข้าเกม
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (::menuCard.isInitialized && menuCard.visibility == View.VISIBLE) {
                     hideSideMenu()
                     return
                 }
-                val dispId = VirtualDisplayManager.getDisplayId(session.id)
-                if (dispId != null) {
-                    thread { VirtualDisplayManager.injectKey(dispId, 4) }
+                val inst = VirtualDisplayManager.getInstance(session.id)
+                if (inst != null) {
+                    thread { VirtualDisplayManager.injectFocusedKey(inst.displayId, inst.width, 4) }
                 } else {
                     finish()
                 }
@@ -104,7 +108,6 @@ class VirtualDisplayActivity : AppCompatActivity() {
             setBackgroundColor(Color.BLACK)
         }
 
-        // ใช้ SurfaceView เพื่อแก้ปัญหาจอดำตอนเข้าแมพ 3D ของ Roblox/Noka
         surfaceView = SurfaceView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -114,7 +117,6 @@ class VirtualDisplayActivity : AppCompatActivity() {
         }
         rootFrame.addView(surfaceView)
 
-        // อัปเดตสัดส่วนและพิกัดสัมผัสทุกครั้งที่หน้าจอเปลี่ยนขนาด (เช่น หลังซ่อนแถบนำทางหรือหมุนจอ)
         rootFrame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             val inst = VirtualDisplayManager.getInstance(session.id) ?: return@addOnLayoutChangeListener
             updateSurfaceAspectRatio(inst.width, inst.height)
@@ -133,13 +135,13 @@ class VirtualDisplayActivity : AppCompatActivity() {
         }
         rootFrame.addView(tvStatusOverlay)
 
-        // แถบปุ่มด่วนขอบซ้าย (⋮ เมนู / ◁ ย้อนกลับในเกม / ⌨ พิมพ์-วางข้อความ) เลื่อนขึ้นลงได้
+        // แถบปุ่มด่วนขอบซ้าย (⋮ เมนู / ◁ ย้อนกลับ / ⌨ พิมพ์-วาง)
         val railLp = FrameLayout.LayoutParams(
             dp(32),
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.START or Gravity.TOP
         ).apply {
-            topMargin = dp(200)
+            topMargin = dp(160)
         }
         sideRail = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -164,8 +166,8 @@ class VirtualDisplayActivity : AppCompatActivity() {
 
         attachDragOrClick(btnHandleMenu) { toggleSideMenu() }
         attachDragOrClick(btnRailBack) {
-            val dispId = VirtualDisplayManager.getDisplayId(session.id) ?: return@attachDragOrClick
-            thread { VirtualDisplayManager.injectKey(dispId, 4) }
+            val inst = VirtualDisplayManager.getInstance(session.id) ?: return@attachDragOrClick
+            thread { VirtualDisplayManager.injectFocusedKey(inst.displayId, inst.width, 4) }
         }
         attachDragOrClick(btnRailKb) {
             hideSideMenu()
@@ -191,7 +193,7 @@ class VirtualDisplayActivity : AppCompatActivity() {
             elevation = dp(8).toFloat()
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
-                dp(230),
+                dp(235),
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.START or Gravity.CENTER_VERTICAL
             ).apply {
@@ -204,14 +206,20 @@ class VirtualDisplayActivity : AppCompatActivity() {
             finish()
         })
 
+        menuCard.addView(makeMenuRow("⛶   ขยายเต็มจอ (แก้กรอบเล็ก)", "#38BDF8") {
+            hideSideMenu()
+            forceMaximizeWindow()
+        })
+
         menuCard.addView(makeMenuRow("⟳   สลับแนวนอน / แนวตั้ง", "#FFFFFF") {
             hideSideMenu()
             rotateVirtualDisplay()
         })
 
-        menuCard.addView(makeMenuRow("⚡   แก้จอดำ (รีเฟรชจอ)", "#38BDF8") {
+        menuCard.addView(makeMenuRow("⎋   กด ESC (เมนูในแมพ)", "#FFFFFF") {
             hideSideMenu()
-            fixBlackScreen()
+            val inst = VirtualDisplayManager.getInstance(session.id) ?: return@makeMenuRow
+            thread { VirtualDisplayManager.injectFocusedKey(inst.displayId, inst.width, 111) }
         })
 
         tvAutoClickRow = makeMenuRow("◎   Auto clicker", "#FFFFFF") {
@@ -324,7 +332,7 @@ class VirtualDisplayActivity : AppCompatActivity() {
             setTextColor(Color.parseColor(colorHex))
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setPadding(dp(14), dp(11), dp(14), dp(11))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -411,9 +419,11 @@ class VirtualDisplayActivity : AppCompatActivity() {
                     val dist = hypot((upX - downX).toDouble(), (upY - downY).toDouble())
                     val dur = (System.currentTimeMillis() - downTime).coerceIn(80L, 1200L)
 
+                    lastTapX = vx1
+                    lastTapY = vy1
+
                     thread {
                         if (dist < tapSlopPx) {
-                            // ใช้พิกัดที่นิ้วกดลง (vx1, vy1) แทนจุดยกนิ้วเพื่อความแม่นยำ
                             VirtualDisplayManager.injectTap(inst.displayId, vx1, vy1)
                         } else {
                             VirtualDisplayManager.injectSwipe(inst.displayId, vx1, vy1, vx2, vy2, dur)
@@ -445,35 +455,30 @@ class VirtualDisplayActivity : AppCompatActivity() {
         }
     }
 
-    private fun fixBlackScreen() {
+    private fun forceMaximizeWindow() {
         val inst = VirtualDisplayManager.getInstance(session.id) ?: return
-        Toast.makeText(this, "กำลังรีเฟรชจอและปรับแนวนอนให้เกม...", Toast.LENGTH_SHORT).show()
-
-        // ถ้าตอนนี้เป็นแนวตั้ง ให้สลับเป็นแนวนอนให้ตรงกับตอนเข้าแมพ Roblox
-        if (inst.width < inst.height) {
-            rotateVirtualDisplay()
-        } else {
-            surfaceView.holder.setFixedSize(inst.width, inst.height)
-            VirtualDisplayManager.refreshDisplaySurface(session.id, surfaceView.holder.surface)
-        }
-
-        // เช็กเผื่อ Activity ของเกมเด้งหนีไปอยู่หน้าจอหลัก (Display 0) แล้วดึงกลับมา
+        Toast.makeText(this, "กำลังสั่งขยายหน้าต่างให้เต็มจอ...", Toast.LENGTH_SHORT).show()
+        surfaceView.holder.setFixedSize(inst.width, inst.height)
+        VirtualDisplayManager.refreshDisplaySurface(session.id, surfaceView.holder.surface)
         thread {
-            val focus0 = WatchdogService.runRootCommand(
-                "dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4"
+            val ids = VirtualDisplayManager.maximizeTaskOnDisplay(
+                session.packageName,
+                inst.displayId,
+                inst.width,
+                inst.height
             )
-            if (focus0.contains(session.packageName) && !focus0.contains("displayId=${inst.displayId}")) {
-                VirtualDisplayManager.launchOnVirtualDisplay(
-                    this@VirtualDisplayActivity,
-                    session,
-                    forceStopFirst = false
-                )
+            runOnUiThread {
+                if (ids.isEmpty()) {
+                    Toast.makeText(this, "ไม่พบ Task ของเกม ลองแตะปุ่ม □ บนแถบหน้าต่างดูครับ", Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(this, "ขยาย Task $ids เต็มจอแล้ว", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
 
     private fun rotateVirtualDisplay() {
-        val newSize = VirtualDisplayManager.toggleOrientation(session.id) ?: return
+        val newSize = VirtualDisplayManager.toggleOrientation(session.id, session.packageName) ?: return
         val isLand = newSize.first > newSize.second
         requestedOrientation = if (isLand) {
             ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
@@ -516,22 +521,42 @@ class VirtualDisplayActivity : AppCompatActivity() {
     }
 
     private fun showInputToolsDialog() {
-        val dispId = VirtualDisplayManager.getDisplayId(session.id) ?: return
+        val inst = VirtualDisplayManager.getInstance(session.id) ?: return
+        val tx = if (lastTapX >= 0) lastTapX else inst.width / 2
+        val ty = if (lastTapY >= 0) lastTapY else inst.height / 2
+
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(14), dp(18), dp(6))
+            setPadding(dp(18), dp(12), dp(18), dp(6))
         }
 
+        val tvHint = TextView(this).apply {
+            text = "พิกัดช่องกรอกล่าสุด: ($tx, $ty) — แตะช่องกรอกในเกมก่อนแล้วค่อยกดส่ง"
+            setTextColor(Color.parseColor("#A1A1AA"))
+            textSize = 11f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        container.addView(tvHint)
+
         val et = EditText(this).apply {
-            hint = "พิมพ์ข้อความที่นี่ (แตะช่องกรอกในเกมก่อนแล้วค่อยกดส่ง)"
+            hint = "พิมพ์ข้อความหรือวางที่นี่..."
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#71717A"))
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
         container.addView(et)
 
-        // ปุ่มลัด Enter / ลบ / วางจากคลิปบอร์ด
-        val row = LinearLayout(this).apply {
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle("ช่วยพิมพ์ / วาง (VD #${inst.displayId})")
+            .setView(container)
+            .setNegativeButton("ปิด", null)
+            .create()
+
+        // แถวปุ่มหลัก (ปิดหน้าต่างก่อนค่อยแตะซ้ำช่องกรอกแล้วส่ง เพื่อไม่ให้ Display 0 แย่งโฟกัส)
+        val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -539,56 +564,81 @@ class VirtualDisplayActivity : AppCompatActivity() {
             ).apply { topMargin = dp(10) }
         }
 
-        row.addView(makeSmallToolBtn("วาง (รองรับไทย)", "#1D7BF2") {
+        row1.addView(makeSmallToolBtn("ส่ง (อังกฤษ/เลข)", "#16A34A") {
+            val txt = et.text.toString()
+            dialog.dismiss()
+            if (txt.isNotEmpty()) {
+                thread { VirtualDisplayManager.injectTextAt(inst.displayId, tx, ty, txt) }
+            }
+        })
+
+        row1.addView(makeSmallToolBtn("วาง (Ctrl+V)", "#1D7BF2") {
             val txt = et.text.toString()
             if (txt.isNotEmpty()) {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("rw_input", txt))
             }
+            dialog.dismiss()
+            thread { VirtualDisplayManager.injectPasteAt(inst.displayId, tx, ty) }
+        })
+        container.addView(row1)
+
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+
+        row2.addView(makeSmallToolBtn("กดค้างช่องกรอก (ขึ้นปุ่มวาง)", "#7C3AED") {
+            val txt = et.text.toString()
+            if (txt.isNotEmpty()) {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("rw_input", txt))
+            }
+            dialog.dismiss()
+            thread { VirtualDisplayManager.injectLongPressAt(inst.displayId, tx, ty) }
+        })
+
+        row2.addView(makeSmallToolBtn("⌫ ลบ", "#3F3F46") {
+            dialog.dismiss()
             thread {
+                Thread.sleep(250L)
+                VirtualDisplayManager.injectTap(inst.displayId, tx, ty)
                 Thread.sleep(150L)
-                VirtualDisplayManager.injectPaste(dispId)
+                VirtualDisplayManager.injectKey(inst.displayId, 67)
             }
-            Toast.makeText(this, "ส่งคำสั่งวาง (Paste) เข้าช่องกรอกแล้ว", Toast.LENGTH_SHORT).show()
         })
 
-        row.addView(makeSmallToolBtn("⌫ ลบ", "#3F3F46") {
-            thread { VirtualDisplayManager.injectKey(dispId, 67) }
-        })
-
-        row.addView(makeSmallToolBtn("↵ Enter", "#16A34A") {
-            thread { VirtualDisplayManager.injectKey(dispId, 66) }
-        })
-
-        container.addView(row)
-
-        MaterialAlertDialogBuilder(this)
-            .setTitle("แป้นพิมพ์ช่วยพิมพ์ (VD #$dispId)")
-            .setView(container)
-            .setPositiveButton("ส่ง (อังกฤษ/เลข)") { _, _ ->
-                val txt = et.text.toString()
-                if (txt.isNotEmpty()) {
-                    thread { VirtualDisplayManager.injectText(dispId, txt) }
-                }
+        row2.addView(makeSmallToolBtn("↵ Enter", "#3F3F46") {
+            dialog.dismiss()
+            thread {
+                Thread.sleep(250L)
+                VirtualDisplayManager.injectTap(inst.displayId, tx, ty)
+                Thread.sleep(150L)
+                VirtualDisplayManager.injectKey(inst.displayId, 66)
             }
-            .setNegativeButton("ปิด", null)
-            .show()
+        })
+        container.addView(row2)
+
+        dialog.show()
     }
 
     private fun makeSmallToolBtn(label: String, colorHex: String, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = label
             setTextColor(Color.WHITE)
-            textSize = 12f
+            textSize = 11f
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(colorHex))
                 cornerRadius = dp(8).toFloat()
             }
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setPadding(dp(6), dp(9), dp(6), dp(9))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(6)
+                marginEnd = dp(5)
             }
             setOnClickListener { onClick() }
         }
@@ -596,23 +646,23 @@ class VirtualDisplayActivity : AppCompatActivity() {
 
     private fun showDiagnosticDialog() {
         val inst = VirtualDisplayManager.getInstance(session.id)
-        Toast.makeText(this, "กำลังตรวจสอบสถานะ Display...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "กำลังตรวจสอบสถานะ Display & Task...", Toast.LENGTH_SHORT).show()
         thread {
             val dispDump = WatchdogService.runRootCommand(
-                "dumpsys window displays | grep -E 'Display:|mCurrentFocus|mFocusedApp|mLastOrientation' | head -n 18"
+                "dumpsys window displays | grep -E 'Display:|mCurrentFocus|mFocusedApp' | head -n 12"
             ).trim()
-            val imePolicy = WatchdogService.runRootCommand(
-                "wm get-display-ime-policy ${inst?.displayId ?: 0} 2>/dev/null"
+            val taskDump = WatchdogService.runRootCommand(
+                "dumpsys activity activities 2>/dev/null | grep -E 'Task\\{|TaskRecord\\{' | grep '${session.packageName}' | head -n 6"
             ).trim()
-            val psOut = WatchdogService.runRootCommand("pidof ${session.packageName}").trim()
             val msg = buildString {
-                appendLine("Session: ${session.name}")
-                appendLine("Package: ${session.packageName}")
+                appendLine("Session: ${session.name} (${session.packageName})")
                 appendLine("Target VD: #${inst?.displayId ?: -1} (${inst?.width}x${inst?.height})")
-                appendLine("IME Policy: ${imePolicy.ifBlank { "default" }}")
-                appendLine("Process PID: ${psOut.ifBlank { "ยังไม่รัน" }}")
+                appendLine("Last Tap: ($lastTapX, $lastTapY)")
                 appendLine()
-                appendLine("=== Window Displays ===")
+                appendLine("=== Tasks ===")
+                appendLine(taskDump.ifBlank { "ไม่พบ Task" })
+                appendLine()
+                appendLine("=== Displays ===")
                 append(dispDump.ifBlank { "อ่านค่าไม่ได้" })
             }
             runOnUiThread {
