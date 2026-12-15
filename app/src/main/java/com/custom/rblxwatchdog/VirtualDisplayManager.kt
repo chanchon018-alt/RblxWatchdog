@@ -11,6 +11,8 @@ import android.os.HandlerThread
 import android.view.Surface
 import java.io.DataOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.concurrent.thread
+import kotlin.random.Random
 
 data class VdInstance(
     val sessionId: String,
@@ -20,16 +22,18 @@ data class VdInstance(
     var height: Int,
     val dpi: Int,
     var bgReader: ImageReader,
-    var currentSurface: Surface? = null
+    var currentSurface: Surface? = null,
+    var currentTexture: SurfaceTexture? = null
 )
 
 object VirtualDisplayManager {
 
     private val instances = ConcurrentHashMap<String, VdInstance>()
+    private val autoClickFlags = ConcurrentHashMap<String, Boolean>()
     private val drainThread = HandlerThread("VdImageDrain").apply { start() }
     private val drainHandler = Handler(drainThread.looper)
 
-    private var multiDisplaySettingsApplied = false
+    private var displaySettingsApplied = false
     private var inputProc: Process? = null
     private var inputOs: DataOutputStream? = null
 
@@ -57,9 +61,9 @@ object VirtualDisplayManager {
     fun getOrCreate(
         context: Context,
         sessionId: String,
-        width: Int = 540,
-        height: Int = 960,
-        dpi: Int = 200
+        width: Int = 720,
+        height: Int = 1280,
+        dpi: Int = 320
     ): VdInstance? {
         instances[sessionId]?.let { return it }
 
@@ -120,6 +124,7 @@ object VirtualDisplayManager {
             val oldSurface = inst.currentSurface
             inst.virtualDisplay.surface = newSurface
             inst.currentSurface = newSurface
+            inst.currentTexture = surfaceTexture
             oldSurface?.release()
             true
         } catch (e: Exception) {
@@ -129,14 +134,19 @@ object VirtualDisplayManager {
     }
 
     @Synchronized
-    fun detachSurface(sessionId: String) {
+    fun detachSurface(sessionId: String, expectedTexture: SurfaceTexture? = null) {
         val inst = instances[sessionId] ?: return
+        // ป้องกันหน้าจอเก่าที่เพิ่งปิดมาถอด Surface ของหน้าจอใหม่ที่เพิ่งสลับเข้าไป
+        if (expectedTexture != null && inst.currentTexture !== expectedTexture) {
+            return
+        }
         val oldSurface = inst.currentSurface
         try {
             inst.virtualDisplay.surface = inst.bgReader.surface
         } catch (_: Exception) {
         }
         inst.currentSurface = null
+        inst.currentTexture = null
         try {
             oldSurface?.release()
         } catch (_: Exception) {
@@ -172,6 +182,7 @@ object VirtualDisplayManager {
 
     @Synchronized
     fun release(sessionId: String) {
+        autoClickFlags.remove(sessionId)
         val inst = instances.remove(sessionId) ?: return
         try {
             inst.virtualDisplay.surface = null
@@ -205,11 +216,14 @@ object VirtualDisplayManager {
         val inst = getOrCreate(context, session.id) ?: return -1
         val dispId = inst.displayId
 
-        if (!multiDisplaySettingsApplied) {
+        // ปิดโหมด Freeform และ Desktop Mode บนจอรอง เพื่อไม่ให้เด้งเป็นหน้าต่างลอยมีหัวแถบ
+        if (!displaySettingsApplied) {
             WatchdogService.runRootCommand(
-                "settings put global force_resizable_activities 1; settings put global enable_freeform_support 1"
+                "settings put global enable_freeform_support 0; " +
+                    "settings put global force_desktop_mode_on_external_displays 0; " +
+                    "settings put global force_resizable_activities 1"
             )
-            multiDisplaySettingsApplied = true
+            displaySettingsApplied = true
         }
 
         if (session.userId > 0) {
@@ -226,26 +240,29 @@ object VirtualDisplayManager {
             else -> ""
         }
 
-        val baseCmd = if (targetUri.isNotBlank()) {
+        val intentPart = if (targetUri.isNotBlank()) {
             val safeUri = targetUri.replace("\"", "\\\"")
-            "am start --user ${session.userId} --display $dispId -f 0x10008000 -a android.intent.action.VIEW -p ${session.packageName} -d \"$safeUri\""
+            "-f 0x10008000 -a android.intent.action.VIEW -p ${session.packageName} -d \"$safeUri\""
         } else {
             val resolved = WatchdogService.runRootCommand(
                 "cmd package resolve-activity --brief --user ${session.userId} ${session.packageName} | tail -n 1"
             ).trim()
             if (resolved.contains("/")) {
-                "am start --user ${session.userId} --display $dispId -f 0x10008000 -n $resolved"
+                "-f 0x10008000 -n $resolved"
             } else {
-                "am start --user ${session.userId} --display $dispId -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p ${session.packageName}"
+                "-f 0x10008000 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p ${session.packageName}"
             }
         }
 
-        val out1 = WatchdogService.runRootCommand("$baseCmd --windowingMode 1")
+        // วาง --windowingMode 1 (Fullscreen) ไว้ก่อนพารามิเตอร์ Intent เสมอ
+        val cmdFull = "am start --user ${session.userId} --display $dispId --windowingMode 1 $intentPart"
+        val out1 = WatchdogService.runRootCommand(cmdFull)
         if (out1.contains("Unknown option", ignoreCase = true) || out1.contains("Error", ignoreCase = true)) {
-            val out2 = WatchdogService.runRootCommand(baseCmd)
+            val cmdFallback = "am start --user ${session.userId} --display $dispId $intentPart"
+            val out2 = WatchdogService.runRootCommand(cmdFallback)
             WatchdogService.appendLog("VD #$dispId launch: ${out2.lines().firstOrNull().orEmpty()}")
         } else {
-            WatchdogService.appendLog("VD #$dispId เปิด ${session.name} สำเร็จ")
+            WatchdogService.appendLog("VD #$dispId เปิดเต็มจอ ${session.name} สำเร็จ")
         }
 
         WatchdogService.sessionStartTimes.putIfAbsent(session.id, System.currentTimeMillis())
@@ -253,7 +270,33 @@ object VirtualDisplayManager {
         return dispId
     }
 
-    // Persistent Root Shell เพื่อให้กดสัมผัสใน VirtualDisplay ตอบสนองไวขึ้น
+    // ==================== AUTO CLICKER ภายใน VirtualDisplay ====================
+
+    fun isAutoClickerOn(sessionId: String): Boolean = autoClickFlags[sessionId] == true
+
+    fun toggleAutoClicker(sessionId: String, intervalMs: Long = 2500L): Boolean {
+        val next = !isAutoClickerOn(sessionId)
+        autoClickFlags[sessionId] = next
+        if (next) {
+            thread(name = "VdAutoClick_$sessionId") {
+                while (autoClickFlags[sessionId] == true) {
+                    val inst = instances[sessionId] ?: break
+                    val rx = (inst.width / 2 + Random.nextInt(-25, 26)).coerceIn(10, inst.width - 10)
+                    val ry = (inst.height / 2 + Random.nextInt(-25, 26)).coerceIn(10, inst.height - 10)
+                    injectTap(inst.displayId, rx, ry)
+                    try {
+                        Thread.sleep(intervalMs)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+                autoClickFlags.remove(sessionId)
+            }
+        }
+        return next
+    }
+
+    // Persistent Root Shell เพื่อให้สัมผัสใน VirtualDisplay ตอบสนองไวขึ้น
     @Synchronized
     private fun sendFastInput(cmd: String) {
         try {
@@ -291,4 +334,3 @@ object VirtualDisplayManager {
         sendFastInput("input -d $displayId text \"$escaped\"")
     }
 }
-
