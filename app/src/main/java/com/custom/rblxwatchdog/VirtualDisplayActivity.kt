@@ -1,21 +1,25 @@
 package com.custom.rblxwatchdog
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.graphics.Color
-import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.Gravity
 import android.view.MotionEvent
-import android.view.TextureView
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlin.concurrent.thread
@@ -26,9 +30,9 @@ class VirtualDisplayActivity : AppCompatActivity() {
 
     private lateinit var session: SessionItem
     private lateinit var rootFrame: FrameLayout
-    private lateinit var textureView: TextureView
+    private lateinit var surfaceView: SurfaceView
     private lateinit var tvStatusOverlay: TextView
-    private lateinit var sideHandle: TextView
+    private lateinit var sideRail: LinearLayout
     private lateinit var menuCard: LinearLayout
     private lateinit var tvAutoClickRow: TextView
 
@@ -49,7 +53,6 @@ class VirtualDisplayActivity : AppCompatActivity() {
         }
         session = found
 
-        // ล็อกแนวหน้าจอให้ตรงกับ VirtualDisplay (ไม่ให้หมุนตะแคงเอง)
         val existingInst = VirtualDisplayManager.getInstance(session.id)
         requestedOrientation = if (existingInst != null && existingInst.width > existingInst.height) {
             ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
@@ -57,9 +60,25 @@ class VirtualDisplayActivity : AppCompatActivity() {
             ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
 
+        // ดักปุ่ม Back ของมือถือ/Redfinger ให้ส่งปุ่มย้อนกลับเข้าไปในเกมแทนการปิดหน้า
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (::menuCard.isInitialized && menuCard.visibility == View.VISIBLE) {
+                    hideSideMenu()
+                    return
+                }
+                val dispId = VirtualDisplayManager.getDisplayId(session.id)
+                if (dispId != null) {
+                    thread { VirtualDisplayManager.injectKey(dispId, 4) }
+                } else {
+                    finish()
+                }
+            }
+        })
+
         enterImmersiveFullscreen()
         buildUi()
-        setupTextureAndTouch()
+        setupSurfaceAndTouch()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -85,17 +104,22 @@ class VirtualDisplayActivity : AppCompatActivity() {
             setBackgroundColor(Color.BLACK)
         }
 
-        // หน้าจอเกมเต็มจอ
-        textureView = TextureView(this).apply {
+        // ใช้ SurfaceView เพื่อแก้ปัญหาจอดำตอนเข้าแมพ 3D ของ Roblox/Noka
+        surfaceView = SurfaceView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 Gravity.CENTER
             )
         }
-        rootFrame.addView(textureView)
+        rootFrame.addView(surfaceView)
 
-        // ข้อความสถานะตอนกำลังโหลด
+        // อัปเดตสัดส่วนและพิกัดสัมผัสทุกครั้งที่หน้าจอเปลี่ยนขนาด (เช่น หลังซ่อนแถบนำทางหรือหมุนจอ)
+        rootFrame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val inst = VirtualDisplayManager.getInstance(session.id) ?: return@addOnLayoutChangeListener
+            updateSurfaceAspectRatio(inst.width, inst.height)
+        }
+
         tvStatusOverlay = TextView(this).apply {
             text = "กำลังเปิด ${session.name}..."
             setTextColor(Color.parseColor("#A1A1AA"))
@@ -109,18 +133,19 @@ class VirtualDisplayActivity : AppCompatActivity() {
         }
         rootFrame.addView(tvStatusOverlay)
 
-        // ปุ่มแถบข้างซ้าย (⋮) เลื่อนขึ้นลงได้เหมือน Kumonai
-        val handleLp = FrameLayout.LayoutParams(dp(28), dp(54), Gravity.START or Gravity.TOP).apply {
-            topMargin = dp(260)
+        // แถบปุ่มด่วนขอบซ้าย (⋮ เมนู / ◁ ย้อนกลับในเกม / ⌨ พิมพ์-วางข้อความ) เลื่อนขึ้นลงได้
+        val railLp = FrameLayout.LayoutParams(
+            dp(32),
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.START or Gravity.TOP
+        ).apply {
+            topMargin = dp(200)
         }
-        sideHandle = TextView(this).apply {
-            text = "⋮"
-            setTextColor(Color.parseColor("#E4E4E7"))
-            textSize = 20f
-            setTypeface(null, Typeface.BOLD)
-            gravity = Gravity.CENTER
+        sideRail = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#CC1A1A1E"))
+                setColor(Color.parseColor("#CC18181B"))
                 cornerRadii = floatArrayOf(
                     0f, 0f,
                     dp(12).toFloat(), dp(12).toFloat(),
@@ -129,45 +154,36 @@ class VirtualDisplayActivity : AppCompatActivity() {
                 )
                 setStroke(dp(1), Color.parseColor("#3F3F46"))
             }
-            layoutParams = handleLp
+            setPadding(0, dp(4), 0, dp(4))
+            layoutParams = railLp
         }
 
-        var handleStartY = 0
-        var touchStartY = 0f
-        var handleMoved = false
-        sideHandle.setOnTouchListener { v, event ->
-            val lp = v.layoutParams as FrameLayout.LayoutParams
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    handleStartY = lp.topMargin
-                    touchStartY = event.rawY
-                    handleMoved = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dy = (event.rawY - touchStartY).toInt()
-                    if (abs(dy) > 10) {
-                        handleMoved = true
-                        val maxTop = (rootFrame.height - v.height - dp(20)).coerceAtLeast(dp(40))
-                        lp.topMargin = (handleStartY + dy).coerceIn(dp(40), maxTop)
-                        v.layoutParams = lp
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!handleMoved) toggleSideMenu()
-                    true
-                }
-                else -> false
-            }
-        }
-        rootFrame.addView(sideHandle)
+        val btnHandleMenu = makeRailButton("⋮", 19f)
+        val btnRailBack = makeRailButton("◁", 15f)
+        val btnRailKb = makeRailButton("⌨", 15f)
 
-        // การ์ดเมนูลอยด้านข้าง (สไตล์เดียวกับภาพตัวอย่าง)
+        attachDragOrClick(btnHandleMenu) { toggleSideMenu() }
+        attachDragOrClick(btnRailBack) {
+            val dispId = VirtualDisplayManager.getDisplayId(session.id) ?: return@attachDragOrClick
+            thread { VirtualDisplayManager.injectKey(dispId, 4) }
+        }
+        attachDragOrClick(btnRailKb) {
+            hideSideMenu()
+            showInputToolsDialog()
+        }
+
+        sideRail.addView(btnHandleMenu)
+        sideRail.addView(makeRailDivider())
+        sideRail.addView(btnRailBack)
+        sideRail.addView(makeRailDivider())
+        sideRail.addView(btnRailKb)
+        rootFrame.addView(sideRail)
+
+        // การ์ดเมนูลอยด้านข้าง
         menuCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F018181B"))
+                setColor(Color.parseColor("#F218181B"))
                 cornerRadius = dp(16).toFloat()
                 setStroke(dp(1), Color.parseColor("#2E2E34"))
             }
@@ -175,22 +191,27 @@ class VirtualDisplayActivity : AppCompatActivity() {
             elevation = dp(8).toFloat()
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
-                dp(215),
+                dp(230),
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.START or Gravity.CENTER_VERTICAL
             ).apply {
-                marginStart = dp(34)
+                marginStart = dp(38)
             }
         }
 
-        menuCard.addView(makeMenuRow("⊞   Dashboard", "#FFFFFF") {
+        menuCard.addView(makeMenuRow("⊞   Dashboard (กลับหน้าหลัก)", "#FFFFFF") {
             hideSideMenu()
             finish()
         })
 
-        menuCard.addView(makeMenuRow("⟳   Rotate screen", "#FFFFFF") {
+        menuCard.addView(makeMenuRow("⟳   สลับแนวนอน / แนวตั้ง", "#FFFFFF") {
             hideSideMenu()
             rotateVirtualDisplay()
+        })
+
+        menuCard.addView(makeMenuRow("⚡   แก้จอดำ (รีเฟรชจอ)", "#38BDF8") {
+            hideSideMenu()
+            fixBlackScreen()
         })
 
         tvAutoClickRow = makeMenuRow("◎   Auto clicker", "#FFFFFF") {
@@ -205,18 +226,12 @@ class VirtualDisplayActivity : AppCompatActivity() {
         }
         menuCard.addView(tvAutoClickRow)
 
-        menuCard.addView(makeMenuRow("⌨   Type / Back", "#FFFFFF") {
-            hideSideMenu()
-            showInputToolsDialog()
-        })
-
         menuCard.addView(makeMenuRow("↻   Restart", "#FFFFFF") {
             hideSideMenu()
             Toast.makeText(this, "กำลังเปิด ${session.name} ใหม่...", Toast.LENGTH_SHORT).show()
             launchSessionInsideVd(forceStopFirst = true)
         })
 
-        // เส้นคั่นก่อนปุ่ม Stop
         menuCard.addView(View(this).apply {
             setBackgroundColor(Color.parseColor("#2A2A30"))
             layoutParams = LinearLayout.LayoutParams(
@@ -246,6 +261,61 @@ class VirtualDisplayActivity : AppCompatActivity() {
         rootFrame.addView(menuCard)
         updateAutoClickerLabel()
         setContentView(rootFrame)
+    }
+
+    private fun makeRailButton(symbol: String, textSp: Float): TextView {
+        return TextView(this).apply {
+            text = symbol
+            setTextColor(Color.parseColor("#E4E4E7"))
+            textSize = textSp
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(38)
+            )
+        }
+    }
+
+    private fun makeRailDivider(): View {
+        return View(this).apply {
+            setBackgroundColor(Color.parseColor("#2E2E34"))
+            layoutParams = LinearLayout.LayoutParams(dp(18), dp(1))
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachDragOrClick(view: View, onClick: () -> Unit) {
+        var railStartY = 0
+        var touchStartY = 0f
+        var moved = false
+
+        view.setOnTouchListener { _, event ->
+            val lp = sideRail.layoutParams as FrameLayout.LayoutParams
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    railStartY = lp.topMargin
+                    touchStartY = event.rawY
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = (event.rawY - touchStartY).toInt()
+                    if (abs(dy) > dp(8)) {
+                        moved = true
+                        val maxTop = (rootFrame.height - sideRail.height - dp(20)).coerceAtLeast(dp(30))
+                        lp.topMargin = (railStartY + dy).coerceIn(dp(30), maxTop)
+                        sideRail.layoutParams = lp
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) onClick()
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     private fun makeMenuRow(textLabel: String, colorHex: String, onClick: () -> Unit): TextView {
@@ -279,16 +349,17 @@ class VirtualDisplayActivity : AppCompatActivity() {
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun setupTextureAndTouch() {
-        textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+    private fun setupSurfaceAndTouch() {
+        surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
                 val inst = VirtualDisplayManager.getOrCreate(this@VirtualDisplayActivity, session.id)
                 if (inst == null) {
                     tvStatusOverlay.text = "ไม่สามารถสร้าง VirtualDisplay บนรอมนี้ได้"
                     return
                 }
-                VirtualDisplayManager.attachSurface(session.id, surface)
-                updateTextureAspectRatio(inst.width, inst.height)
+                holder.setFixedSize(inst.width, inst.height)
+                VirtualDisplayManager.attachDirectSurface(session.id, holder.surface)
+                updateSurfaceAspectRatio(inst.width, inst.height)
 
                 if (autoLaunch && !launchedOnce) {
                     launchedOnce = true
@@ -298,25 +369,23 @@ class VirtualDisplayActivity : AppCompatActivity() {
                 }
             }
 
-            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {}
-
-            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                VirtualDisplayManager.detachSurface(session.id, surface)
-                return true
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                val inst = VirtualDisplayManager.getInstance(session.id) ?: return
+                VirtualDisplayManager.attachDirectSurface(session.id, holder.surface)
+                updateSurfaceAspectRatio(inst.width, inst.height)
             }
 
-            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
-                if (tvStatusOverlay.visibility == View.VISIBLE) {
-                    tvStatusOverlay.visibility = View.GONE
-                }
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                VirtualDisplayManager.detachDirectSurface(session.id, holder.surface)
             }
-        }
+        })
 
         var downX = 0f
         var downY = 0f
         var downTime = 0L
+        val tapSlopPx = dp(12).toDouble()
 
-        textureView.setOnTouchListener { v, event ->
+        surfaceView.setOnTouchListener { v, event ->
             if (menuCard.visibility == View.VISIBLE) {
                 hideSideMenu()
                 return@setOnTouchListener true
@@ -340,11 +409,12 @@ class VirtualDisplayActivity : AppCompatActivity() {
                     val vx2 = ((upX / v.width) * inst.width).toInt().coerceIn(0, inst.width - 1)
                     val vy2 = ((upY / v.height) * inst.height).toInt().coerceIn(0, inst.height - 1)
                     val dist = hypot((upX - downX).toDouble(), (upY - downY).toDouble())
-                    val dur = (System.currentTimeMillis() - downTime).coerceIn(80L, 1000L)
+                    val dur = (System.currentTimeMillis() - downTime).coerceIn(80L, 1200L)
 
                     thread {
-                        if (dist < 25.0) {
-                            VirtualDisplayManager.injectTap(inst.displayId, vx2, vy2)
+                        if (dist < tapSlopPx) {
+                            // ใช้พิกัดที่นิ้วกดลง (vx1, vy1) แทนจุดยกนิ้วเพื่อความแม่นยำ
+                            VirtualDisplayManager.injectTap(inst.displayId, vx1, vy1)
                         } else {
                             VirtualDisplayManager.injectSwipe(inst.displayId, vx1, vy1, vx2, vy2, dur)
                         }
@@ -368,7 +438,36 @@ class VirtualDisplayActivity : AppCompatActivity() {
             runOnUiThread {
                 if (dispId < 0) {
                     tvStatusOverlay.text = "สร้าง VirtualDisplay ล้มเหลว"
+                } else {
+                    rootFrame.postDelayed({ tvStatusOverlay.visibility = View.GONE }, 2500L)
                 }
+            }
+        }
+    }
+
+    private fun fixBlackScreen() {
+        val inst = VirtualDisplayManager.getInstance(session.id) ?: return
+        Toast.makeText(this, "กำลังรีเฟรชจอและปรับแนวนอนให้เกม...", Toast.LENGTH_SHORT).show()
+
+        // ถ้าตอนนี้เป็นแนวตั้ง ให้สลับเป็นแนวนอนให้ตรงกับตอนเข้าแมพ Roblox
+        if (inst.width < inst.height) {
+            rotateVirtualDisplay()
+        } else {
+            surfaceView.holder.setFixedSize(inst.width, inst.height)
+            VirtualDisplayManager.refreshDisplaySurface(session.id, surfaceView.holder.surface)
+        }
+
+        // เช็กเผื่อ Activity ของเกมเด้งหนีไปอยู่หน้าจอหลัก (Display 0) แล้วดึงกลับมา
+        thread {
+            val focus0 = WatchdogService.runRootCommand(
+                "dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4"
+            )
+            if (focus0.contains(session.packageName) && !focus0.contains("displayId=${inst.displayId}")) {
+                VirtualDisplayManager.launchOnVirtualDisplay(
+                    this@VirtualDisplayActivity,
+                    session,
+                    forceStopFirst = false
+                )
             }
         }
     }
@@ -382,64 +481,117 @@ class VirtualDisplayActivity : AppCompatActivity() {
             ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
 
-        val st = textureView.surfaceTexture
-        if (st != null) {
-            VirtualDisplayManager.attachSurface(session.id, st)
-        }
-        rootFrame.postDelayed({ updateTextureAspectRatio(newSize.first, newSize.second) }, 150L)
+        surfaceView.holder.setFixedSize(newSize.first, newSize.second)
+        VirtualDisplayManager.refreshDisplaySurface(session.id, surfaceView.holder.surface)
+        rootFrame.postDelayed({ updateSurfaceAspectRatio(newSize.first, newSize.second) }, 180L)
         Toast.makeText(
             this,
-            if (isLand) "สลับเป็นแนวนอน (${newSize.first}x${newSize.second})" else "สลับเป็นแนวตั้ง (${newSize.first}x${newSize.second})",
+            if (isLand) "แนวนอน (${newSize.first}x${newSize.second})" else "แนวตั้ง (${newSize.first}x${newSize.second})",
             Toast.LENGTH_SHORT
         ).show()
     }
 
-    private fun updateTextureAspectRatio(vdW: Int, vdH: Int) {
-        rootFrame.post {
-            val cw = rootFrame.width
-            val ch = rootFrame.height
-            if (cw <= 0 || ch <= 0 || vdW <= 0 || vdH <= 0) return@post
+    private fun updateSurfaceAspectRatio(vdW: Int, vdH: Int) {
+        val cw = rootFrame.width
+        val ch = rootFrame.height
+        if (cw <= 0 || ch <= 0 || vdW <= 0 || vdH <= 0) return
 
-            val containerRatio = cw.toFloat() / ch.toFloat()
-            val vdRatio = vdW.toFloat() / vdH.toFloat()
+        val containerRatio = cw.toFloat() / ch.toFloat()
+        val vdRatio = vdW.toFloat() / vdH.toFloat()
 
-            val targetW: Int
-            val targetH: Int
-            if (containerRatio > vdRatio) {
-                targetH = ch
-                targetW = (ch * vdRatio).toInt()
-            } else {
-                targetW = cw
-                targetH = (cw / vdRatio).toInt()
-            }
+        val targetW: Int
+        val targetH: Int
+        if (containerRatio > vdRatio) {
+            targetH = ch
+            targetW = (ch * vdRatio).toInt()
+        } else {
+            targetW = cw
+            targetH = (cw / vdRatio).toInt()
+        }
 
-            textureView.layoutParams = FrameLayout.LayoutParams(targetW, targetH, Gravity.CENTER)
-            textureView.requestLayout()
+        val curLp = surfaceView.layoutParams as? FrameLayout.LayoutParams
+        if (curLp == null || curLp.width != targetW || curLp.height != targetH) {
+            surfaceView.layoutParams = FrameLayout.LayoutParams(targetW, targetH, Gravity.CENTER)
         }
     }
 
     private fun showInputToolsDialog() {
         val dispId = VirtualDisplayManager.getDisplayId(session.id) ?: return
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(6))
+        }
+
         val et = EditText(this).apply {
-            hint = "พิมพ์ข้อความ (อังกฤษ/ตัวเลข) เพื่อส่งเข้าช่องกรอก"
+            hint = "พิมพ์ข้อความที่นี่ (แตะช่องกรอกในเกมก่อนแล้วค่อยกดส่ง)"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#71717A"))
-            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
         }
+        container.addView(et)
+
+        // ปุ่มลัด Enter / ลบ / วางจากคลิปบอร์ด
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+
+        row.addView(makeSmallToolBtn("วาง (รองรับไทย)", "#1D7BF2") {
+            val txt = et.text.toString()
+            if (txt.isNotEmpty()) {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("rw_input", txt))
+            }
+            thread {
+                Thread.sleep(150L)
+                VirtualDisplayManager.injectPaste(dispId)
+            }
+            Toast.makeText(this, "ส่งคำสั่งวาง (Paste) เข้าช่องกรอกแล้ว", Toast.LENGTH_SHORT).show()
+        })
+
+        row.addView(makeSmallToolBtn("⌫ ลบ", "#3F3F46") {
+            thread { VirtualDisplayManager.injectKey(dispId, 67) }
+        })
+
+        row.addView(makeSmallToolBtn("↵ Enter", "#16A34A") {
+            thread { VirtualDisplayManager.injectKey(dispId, 66) }
+        })
+
+        container.addView(row)
+
         MaterialAlertDialogBuilder(this)
-            .setTitle("พิมพ์ข้อความ / ปุ่ม Back (VD #$dispId)")
-            .setView(et)
-            .setPositiveButton("ส่งข้อความ") { _, _ ->
+            .setTitle("แป้นพิมพ์ช่วยพิมพ์ (VD #$dispId)")
+            .setView(container)
+            .setPositiveButton("ส่ง (อังกฤษ/เลข)") { _, _ ->
                 val txt = et.text.toString()
                 if (txt.isNotEmpty()) {
                     thread { VirtualDisplayManager.injectText(dispId, txt) }
                 }
             }
-            .setNeutralButton("กดปุ่ม Back") { _, _ ->
-                thread { VirtualDisplayManager.injectKey(dispId, 4) }
-            }
             .setNegativeButton("ปิด", null)
             .show()
+    }
+
+    private fun makeSmallToolBtn(label: String, colorHex: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(colorHex))
+                cornerRadius = dp(8).toFloat()
+            }
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener { onClick() }
+        }
     }
 
     private fun showDiagnosticDialog() {
@@ -447,15 +599,17 @@ class VirtualDisplayActivity : AppCompatActivity() {
         Toast.makeText(this, "กำลังตรวจสอบสถานะ Display...", Toast.LENGTH_SHORT).show()
         thread {
             val dispDump = WatchdogService.runRootCommand(
-                "dumpsys window displays | grep -E 'Display:|mCurrentFocus|mFocusedApp' | head -n 16"
+                "dumpsys window displays | grep -E 'Display:|mCurrentFocus|mFocusedApp|mLastOrientation' | head -n 18"
             ).trim()
-            val freeformVal = WatchdogService.runRootCommand("settings get global enable_freeform_support").trim()
+            val imePolicy = WatchdogService.runRootCommand(
+                "wm get-display-ime-policy ${inst?.displayId ?: 0} 2>/dev/null"
+            ).trim()
             val psOut = WatchdogService.runRootCommand("pidof ${session.packageName}").trim()
             val msg = buildString {
                 appendLine("Session: ${session.name}")
                 appendLine("Package: ${session.packageName}")
                 appendLine("Target VD: #${inst?.displayId ?: -1} (${inst?.width}x${inst?.height})")
-                appendLine("Freeform Setting: $freeformVal")
+                appendLine("IME Policy: ${imePolicy.ifBlank { "default" }}")
                 appendLine("Process PID: ${psOut.ifBlank { "ยังไม่รัน" }}")
                 appendLine()
                 appendLine("=== Window Displays ===")
