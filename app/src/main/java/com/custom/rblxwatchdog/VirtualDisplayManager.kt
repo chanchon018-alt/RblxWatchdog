@@ -12,6 +12,9 @@ import android.view.Surface
 import java.io.DataOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.random.Random
 
 data class VdInstance(
@@ -23,6 +26,7 @@ data class VdInstance(
     val dpi: Int,
     var bgReader: ImageReader,
     var currentSurface: Surface? = null,
+    var ownsCurrentSurface: Boolean = false,
     var currentTexture: SurfaceTexture? = null
 )
 
@@ -61,42 +65,65 @@ object VirtualDisplayManager {
     fun getOrCreate(
         context: Context,
         sessionId: String,
-        width: Int = 720,
-        height: Int = 1280,
+        width: Int = 0,
+        height: Int = 0,
         dpi: Int = 320
     ): VdInstance? {
         instances[sessionId]?.let { return it }
 
+        // คำนวณสัดส่วนให้ตรงกับหน้าจอ Redfinger จริง (ฐาน 720p) เพื่อให้สัมผัสตรงจุดที่สุด
+        val dmRes = context.resources.displayMetrics
+        val shortSide = min(dmRes.widthPixels, dmRes.heightPixels).coerceAtLeast(1)
+        val longSide = max(dmRes.widthPixels, dmRes.heightPixels).coerceAtLeast(1)
+        val calcW = if (width > 0) width else 720
+        val calcH = if (height > 0) {
+            height
+        } else {
+            ((((calcW.toFloat() * longSide) / shortSide) / 8f).roundToInt() * 8).coerceAtLeast(calcW)
+        }
+
         val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-        val reader = createBgReader(width, height)
+        val reader = createBgReader(calcW, calcH)
         val vdName = "RW_VD_${sessionId.take(6)}"
 
         val vd = try {
             dm.createVirtualDisplay(
                 vdName,
-                width,
-                height,
+                calcW,
+                calcH,
                 dpi,
                 reader.surface,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
             )
         } catch (_: Exception) {
             try {
                 dm.createVirtualDisplay(
                     vdName,
-                    width,
-                    height,
+                    calcW,
+                    calcH,
                     dpi,
                     reader.surface,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                        DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
                 )
-            } catch (e: Exception) {
-                reader.close()
-                WatchdogService.appendLog("สร้าง VirtualDisplay ไม่สำเร็จ: ${e.message}")
-                return null
+            } catch (_: Exception) {
+                try {
+                    dm.createVirtualDisplay(
+                        vdName,
+                        calcW,
+                        calcH,
+                        dpi,
+                        reader.surface,
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
+                    )
+                } catch (e: Exception) {
+                    reader.close()
+                    WatchdogService.appendLog("สร้าง VirtualDisplay ไม่สำเร็จ: ${e.message}")
+                    return null
+                }
             }
         }
 
@@ -105,16 +132,27 @@ object VirtualDisplayManager {
             sessionId = sessionId,
             virtualDisplay = vd,
             displayId = dispId,
-            width = width,
-            height = height,
+            width = calcW,
+            height = calcH,
             dpi = dpi,
             bgReader = reader
         )
         instances[sessionId] = inst
-        WatchdogService.appendLog("สร้าง VirtualDisplay #$dispId (${width}x$height)")
+        WatchdogService.appendLog("สร้าง VirtualDisplay #$dispId (${calcW}x$calcH)")
+
+        thread { enableImeOnDisplay(dispId) }
         return inst
     }
 
+    fun enableImeOnDisplay(dispId: Int) {
+        WatchdogService.runRootCommand(
+            "wm set-display-ime-policy $dispId 0 2>/dev/null; " +
+                "wm set-display-ime-policy $dispId local 2>/dev/null; " +
+                "settings put secure show_ime_with_hard_keyboard 1"
+        )
+    }
+
+    // ใช้สำหรับพรีวิวบนการ์ด Dashboard (TextureView)
     @Synchronized
     fun attachSurface(sessionId: String, surfaceTexture: SurfaceTexture): Boolean {
         val inst = instances[sessionId] ?: return false
@@ -122,13 +160,35 @@ object VirtualDisplayManager {
             surfaceTexture.setDefaultBufferSize(inst.width, inst.height)
             val newSurface = Surface(surfaceTexture)
             val oldSurface = inst.currentSurface
+            val ownedOld = inst.ownsCurrentSurface
             inst.virtualDisplay.surface = newSurface
             inst.currentSurface = newSurface
+            inst.ownsCurrentSurface = true
             inst.currentTexture = surfaceTexture
-            oldSurface?.release()
+            if (ownedOld) oldSurface?.release()
             true
         } catch (e: Exception) {
-            WatchdogService.appendLog("Attach Surface Err: ${e.message}")
+            WatchdogService.appendLog("Attach Texture Err: ${e.message}")
+            false
+        }
+    }
+
+    // ใช้สำหรับหน้าจอเล่นเกมเต็มจอ (SurfaceView - ลดปัญหาจอดำจาก OpenGL/Vulkan)
+    @Synchronized
+    fun attachDirectSurface(sessionId: String, surface: Surface): Boolean {
+        val inst = instances[sessionId] ?: return false
+        if (!surface.isValid) return false
+        return try {
+            val oldSurface = inst.currentSurface
+            val ownedOld = inst.ownsCurrentSurface
+            inst.virtualDisplay.surface = surface
+            inst.currentSurface = surface
+            inst.ownsCurrentSurface = false
+            inst.currentTexture = null
+            if (ownedOld && oldSurface !== surface) oldSurface?.release()
+            true
+        } catch (e: Exception) {
+            WatchdogService.appendLog("Attach SurfaceView Err: ${e.message}")
             false
         }
     }
@@ -136,21 +196,35 @@ object VirtualDisplayManager {
     @Synchronized
     fun detachSurface(sessionId: String, expectedTexture: SurfaceTexture? = null) {
         val inst = instances[sessionId] ?: return
-        // ป้องกันหน้าจอเก่าที่เพิ่งปิดมาถอด Surface ของหน้าจอใหม่ที่เพิ่งสลับเข้าไป
-        if (expectedTexture != null && inst.currentTexture !== expectedTexture) {
-            return
-        }
+        if (expectedTexture != null && inst.currentTexture !== expectedTexture) return
         val oldSurface = inst.currentSurface
+        val ownedOld = inst.ownsCurrentSurface
         try {
             inst.virtualDisplay.surface = inst.bgReader.surface
         } catch (_: Exception) {
         }
         inst.currentSurface = null
+        inst.ownsCurrentSurface = false
         inst.currentTexture = null
+        if (ownedOld) {
+            try {
+                oldSurface?.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    @Synchronized
+    fun detachDirectSurface(sessionId: String, expectedSurface: Surface) {
+        val inst = instances[sessionId] ?: return
+        if (inst.currentSurface !== expectedSurface) return
         try {
-            oldSurface?.release()
+            inst.virtualDisplay.surface = inst.bgReader.surface
         } catch (_: Exception) {
         }
+        inst.currentSurface = null
+        inst.ownsCurrentSurface = false
+        inst.currentTexture = null
     }
 
     @Synchronized
@@ -177,7 +251,28 @@ object VirtualDisplayManager {
             oldReader.close()
         } catch (_: Exception) {
         }
+        thread {
+            WatchdogService.runRootCommand("wm size reset -d ${inst.displayId} 2>/dev/null")
+            enableImeOnDisplay(inst.displayId)
+        }
         return newW to newH
+    }
+
+    @Synchronized
+    fun refreshDisplaySurface(sessionId: String, activeSurface: Surface?) {
+        val inst = instances[sessionId] ?: return
+        try {
+            inst.virtualDisplay.surface = inst.bgReader.surface
+            if (activeSurface != null && activeSurface.isValid) {
+                inst.virtualDisplay.surface = activeSurface
+                inst.currentSurface = activeSurface
+                inst.ownsCurrentSurface = false
+            }
+        } catch (_: Exception) {
+        }
+        thread {
+            injectKey(inst.displayId, 224) // KEYCODE_WAKEUP กระตุ้นการวาดเฟรมใหม่
+        }
     }
 
     @Synchronized
@@ -189,9 +284,11 @@ object VirtualDisplayManager {
             inst.virtualDisplay.release()
         } catch (_: Exception) {
         }
-        try {
-            inst.currentSurface?.release()
-        } catch (_: Exception) {
+        if (inst.ownsCurrentSurface) {
+            try {
+                inst.currentSurface?.release()
+            } catch (_: Exception) {
+            }
         }
         try {
             inst.bgReader.close()
@@ -216,15 +313,16 @@ object VirtualDisplayManager {
         val inst = getOrCreate(context, session.id) ?: return -1
         val dispId = inst.displayId
 
-        // ปิดโหมด Freeform และ Desktop Mode บนจอรอง เพื่อไม่ให้เด้งเป็นหน้าต่างลอยมีหัวแถบ
         if (!displaySettingsApplied) {
             WatchdogService.runRootCommand(
                 "settings put global enable_freeform_support 0; " +
                     "settings put global force_desktop_mode_on_external_displays 0; " +
-                    "settings put global force_resizable_activities 1"
+                    "settings put global force_resizable_activities 1; " +
+                    "settings put secure show_ime_with_hard_keyboard 1"
             )
             displaySettingsApplied = true
         }
+        enableImeOnDisplay(dispId)
 
         if (session.userId > 0) {
             WatchdogService.runRootCommand("am start-user ${session.userId}")
@@ -254,7 +352,6 @@ object VirtualDisplayManager {
             }
         }
 
-        // วาง --windowingMode 1 (Fullscreen) ไว้ก่อนพารามิเตอร์ Intent เสมอ
         val cmdFull = "am start --user ${session.userId} --display $dispId --windowingMode 1 $intentPart"
         val out1 = WatchdogService.runRootCommand(cmdFull)
         if (out1.contains("Unknown option", ignoreCase = true) || out1.contains("Error", ignoreCase = true)) {
@@ -270,7 +367,7 @@ object VirtualDisplayManager {
         return dispId
     }
 
-    // ==================== AUTO CLICKER ภายใน VirtualDisplay ====================
+    // ==================== AUTO CLICKER ====================
 
     fun isAutoClickerOn(sessionId: String): Boolean = autoClickFlags[sessionId] == true
 
@@ -296,16 +393,29 @@ object VirtualDisplayManager {
         return next
     }
 
-    // Persistent Root Shell เพื่อให้สัมผัสใน VirtualDisplay ตอบสนองไวขึ้น
+    // ==================== FAST ROOT INPUT (ระบายบัฟเฟอร์ไม่ให้ค้าง) ====================
+
     @Synchronized
     private fun sendFastInput(cmd: String) {
         try {
             if (inputProc == null || !inputProc!!.isAlive || inputOs == null) {
                 inputProc?.destroy()
-                inputProc = ProcessBuilder("su").redirectErrorStream(true).start()
-                inputOs = DataOutputStream(inputProc!!.outputStream)
+                val proc = ProcessBuilder("su").redirectErrorStream(true).start()
+                inputProc = proc
+                inputOs = DataOutputStream(proc.outputStream)
+                // อ่านทิ้ง output ในพื้นหลังป้องกัน pipe เต็มแล้วสัมผัสค้าง
+                thread(isDaemon = true, name = "VdInputDrain") {
+                    try {
+                        val buf = ByteArray(1024)
+                        val ins = proc.inputStream
+                        while (ins.read(buf) != -1) {
+                            // discard
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
             }
-            inputOs!!.writeBytes("$cmd\n")
+            inputOs!!.writeBytes("$cmd >/dev/null 2>&1\n")
             inputOs!!.flush()
         } catch (_: Exception) {
             try {
@@ -329,8 +439,14 @@ object VirtualDisplayManager {
         sendFastInput("input -d $displayId keyevent $keyCode")
     }
 
+    fun injectPaste(displayId: Int) {
+        sendFastInput("input -d $displayId keyevent 279")
+    }
+
     fun injectText(displayId: Int, rawText: String) {
-        val escaped = rawText.replace(" ", "%s").replace("\"", "\\\"")
-        sendFastInput("input -d $displayId text \"$escaped\"")
+        val safe = rawText
+            .replace(" ", "%s")
+            .replace("'", "'\\''")
+        sendFastInput("input -d $displayId text '$safe'")
     }
 }
